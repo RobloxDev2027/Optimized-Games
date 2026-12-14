@@ -1,60 +1,28 @@
-# Optimized Games — V1.2.0
+# Optimized Games 2.0.0 — Windows native rewrite (test release)
 
-Experimental Windows x64 native Rust desktop application. No administrator privileges required for normal use. No browser runtime, game injection, registry edits, game executable patches, or downloaded configuration scripts.
+Rust, native Win32 controls, no embedded web browser, no OpenGL renderer. This is an engineering test release; performance goals are not verified measurements.
 
-## Test build
+## Download / build
+[Windows Actions builds](https://github.com/RobloxDev2027/Optimized-Games/actions). Select a successful Windows V2.0 run and download the x64 ZIP artifact. Extract and run Optimized-Games-v2.0.exe. The binary is unsigned. Windows 10/11 and MSVC runtime may be required.
 
-Open [GitHub Actions](https://github.com/RobloxDev2027/Optimized-Games/actions), select a successful **Windows V1.2** run and download the Windows x64 artifact. Extract the ZIP and run Optimized-Games-v1.2.exe. The executable is unsigned. If no successful build exists, use the source build below.
+```powershell
+cargo test
+cargo build --release
+```
 
-Requires Windows 10/11, a working OpenGL driver, Steam, and the Visual C++ runtime if not already installed.
+## Setup and review
+- Steam manifests and registry-based library enumeration; optional extra Steam root. Enter an optional exact config file/directory and refresh. Session-only discovery cache, bounded search, explicit refresh.
+- Enter CPU, GPU, RAM GiB, logical threads, VRAM GiB, FPS (30–240), or detect. Save preferences in LocalAppData/OptimizedGames/settings.json. Display mode and utilization are available in System snapshot; VRAM detection is NVIDIA-specific when nvidia-smi is installed.
+- Ten profiles and eleven independent goals. Select one to eight files, check them, review exact old/new lines with explanations, copy manual guide. Overrides use Key=Value; Key2=Value and must correspond to selected adapter rules and conservative validated ranges.
+- Close game, verify file ownership, accept cloud risk and confirm before apply. Process scan is best-effort for unknown executables and may miss processes with inaccessible paths; failure to query blocks writes. No process is killed. Preflight all files, apply per-file verified backups, persist last transaction, attempt rollback of completed files if another fails. Not a crash-atomic transaction; adjacent backups survive failures. History and last batch are local. Restore requires verification and refuses newer external edits.
+- Supported write adapters: MWIII cod23 CST (main, MP/BR/SP), BO3 players/config.ini, Unreal GameUserSettings.ini known keys only. New COD files and other formats can be discovered; JSON/XML get read-only syntax inspection; VDF/other text read-only. No arbitrary remote rules or unsupported writes.
+- Research uses PCGamingWiki and provides Steam community and web-search URLs; no autonomous scraping or automatic internet-sourced config writes. No game injection, registry changes, anti-cheat modifications, or system-wide tuning.
 
-## Source build
+## Benchmark
+Capture BEFORE and AFTER with Intel PresentMon separately (same game/scene/resolution/length/settings). Enter CSV path and exact executable (e.g. cod.exe), import BEFORE and AFTER, compare. Requires Application, ProcessID, SwapChainAddress, MsBetweenPresents columns; one process/swap chain only, optional MsCPUBusy/MsGPUBusy. Reports average presented FPS, slowest-1% and slowest-0.1% reciprocal mean frame time (0.1% requires 1000 frames), P99 interval and optional busy times. Not displayed FPS or input latency. Recommendations are signals, not guaranteed bottlenecks. Use repeat captures, then manually choose keep/restore. Live overlay and bundled capture are not included.
+- [PresentMon capture documentation](https://github.com/GameTechDev/PresentMon/blob/main/README-CaptureApplication.md)
+- [Native Windows GUI](https://docs.rs/native-windows-gui/1.0.13/native_windows_gui/)
+- [MWIII community configuration guide](https://jordantbh.tv/cod/mw3/settings/pc/configuration/)
 
-Install Rust stable and the Microsoft C++ Build Tools with Desktop development with C++. In the repository directory:
-
-    cargo test
-    cargo build --release
-
-Output: target/release/optimized-games.exe.
-
-## Workflow
-
-1. Steam discovery reads the registry and libraryfolders.vdf, then appmanifest files in each library. No whole-drive scan. Optional manual Steam root supports nonstandard locations.
-2. Open Settings. Detect CPU/GPU/RAM via Windows CIM or enter them manually. NVIDIA VRAM uses nvidia-smi when available; otherwise enter dedicated VRAM manually. Set logical threads and desired FPS.
-3. Select the game and its configuration candidate. Discovery searches bounded game-related directories, Steam userdata, common Documents/OneDrive and AppData locations, and a few aliases.
-4. Choose Performance, Balanced, or Quality. The hardware tier is a conservative heuristic, not a measured FPS prediction. Preview lists proposed changes.
-5. Exit the game, confirm ownership of the selected file, apply with a timestamped adjacent backup. Restore the last in-session edit or manually copy the backup after exiting the game. External edits invalidate the preview/restore instead of being overwritten.
-6. If no candidate is found, an online PCGamingWiki search starts automatically. Only the game title is sent. Results and possible paths are evidence, not executable instructions. Browser web search is available; use an exact local path to retry.
-
-## Write adapter coverage
-
-- Black Ops III (Steam AppID 311210): exact players/config.ini path; supported existing integer graphics values and FPS cap only.
-- Unreal Engine GameUserSettings.ini: existing integer keys in [ScalabilityGroups] only; confirm the file belongs to the selected game. No arbitrary engine commands.
-- Other INI, CST, TXT, VDF, CFG, XML, JSON and related files: discovery/research only. MWIII has a versioned CST adapter; CS2 remains discovery-only. Shared Call of Duty HQ manifests can represent multiple titles.
-- UTF-8 text only; no new keys, no duplicate keys, no blind replacement, no save files, no game executable changes. No automatic config imports.
-
-## Limitations
-
-V1 does not benchmark games, guarantee FPS, enumerate every possible config location, persist hardware settings, or automatically scrape every website. Search API availability and game-specific path aliases vary. Close games before changing settings and beware Steam Cloud synchronization. Test on a noncritical game first. The adjacent backup survives app restarts. Windows CI tests run before building the release artifact.
-
-## References
-
-- PCGamingWiki API: https://www.pcgamingwiki.com/wiki/API
-- BO3 config example: https://steamcommunity.com/app/311210/discussions/0/405693392908701310/
-- Unreal scalability: https://dev.epicgames.com/documentation/unreal-engine/scalability-reference-for-unreal-engine
-- eframe: https://docs.rs/eframe/0.31.1/eframe/
-
-
-## V1.1 update
-- MWIII / Call of Duty HQ: existing keys in options.4.cod23.cst and BR/MP/SP variants under players, using the numeric version suffix. Preview each file individually. No newer COD format support yet.
-- Eleven independent goals with inline effects and tradeoffs. Three quick profiles. Goals unsupported by an adapter may have no effect. The color option chooses SDR sRGB only on supported MWIII settings; it is opt-in. Reflex requires NVIDIA hardware. No network tuning or guaranteed performance improvements.
-- Configuration health reports matching, differing, and unavailable keys; missing keys are not inserted. No write or backup for an already-matching file. Unrecognized values and duplicate target keys stop the preview. Exact original bytes and comments are preserved outside selected values.
-- Cached game-name filtering and virtualized visible rows reduce UI work for large libraries. Applying transfers the preview buffer instead of cloning it. First UI update timing is displayed; actual startup and working-set improvements still need Windows measurements.
-- Sources: https://jordantbh.tv/cod/mw3/settings/pc/configuration/ and https://es.scribd.com/document/793380630/options-4-cod23 (community config example; actual versions vary).
-
-
-## V1.2 — review workspace and diagnostics
-- Separate Setup, Review & manual, and Research screens; longer explanations; target FPS on the setup screen.
-- Review shows exact file, line number, original value, suggested value, reason and replacement line. Copy one line, the complete manual guide, or the file path; open the parent folder. Matching settings can be shown as well. Unsupported keys are never added. Manual instructions are a snapshot: recheck before editing, close the game, preserve encoding, and create your own backup.
-- Disk-backed undo retains paths and SHA-256 digests, not the full configuration in memory. Both current and backup file digests are checked before restoring; newer edits are not overwritten. Reads are bounded to 2 MiB.
-- Steam scanning begins after the first UI update; scan and file buffers are released when changing context. On-demand Windows memory counters show working set and private committed bytes in MiB. No forced trimming or polling. Driver and UI allocations remain; actual startup and RAM savings require a same-system comparison.
+## Performance and limitations
+The native UI replaces the previous egui/OpenGL stack; no periodic renderer or telemetry polling. Worker operations notify the event loop only on completion. Buffer caps, session caches and checksum-only undo limit retained allocations. Measure startup and working set on real Windows hardware. No automatic updater or remote rule download, integrated live overlay, exhaustive adapter coverage, or guaranteed FPS/RAM improvements. V2.0 is a test release, not a claim of feature-complete production readiness.

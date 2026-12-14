@@ -1,10 +1,10 @@
 use std::{collections::{BTreeSet, HashSet}, env, fs, io::{self, Read, Write}, path::{Path, PathBuf}, process::Command, time::{SystemTime, UNIX_EPOCH}};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Game { pub id: String, pub name: String, pub dir: PathBuf, pub library: PathBuf }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Specs { pub cpu: String, pub gpu: String, pub ram: u32, pub threads: u32, pub vram: u32, pub fps: u32 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode { Performance, Balanced, Quality }
 pub const GOALS: [(&str,&str); 11] = [
     ("Frame rate target","Set a gameplay FPS cap. Does not generate extra FPS."),
@@ -19,7 +19,7 @@ pub const GOALS: [(&str,&str); 11] = [
     ("Disable VSync","Reduce possible synchronization delay; can introduce tearing."),
     ("Frame generation off","Avoid added interpolation latency in supported MWIII configurations; displayed FPS may fall."),
 ];
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Goals(pub [bool; 11]);
 impl Default for Goals { fn default()->Self { Self([true,true,false,false,false,false,false,false,false,false,false]) } }
 #[derive(Clone,Debug)]
@@ -75,7 +75,7 @@ fn rule(r:&mut Vec<Rule>,key:&'static str,target:impl ToString,allowed:&'static 
 }
 #[derive(Clone, Debug)]
 pub struct Plan { pub path: PathBuf, pub before: Vec<u8>, pub after: Vec<u8>, pub changes: Vec<String>, pub audit: Audit }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Undo { pub path: PathBuf, pub backup: PathBuf, before_hash:[u8;32], after_hash:[u8;32] }
 
 pub fn command(name: &str) -> Command {
@@ -198,7 +198,8 @@ fn candidate(p: &Path) -> bool {
     let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     if n.contains("backup") || n.contains("default") || n.contains("ogbak") { return false; }
     let ext = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    if !["ini","cfg","cst","txt","vdf","json","xml","toml","yaml","yml"].contains(&ext.as_str()) { return false; }
+    if !["ini","cfg","cst","txt","txt0","txt1","vdf","json","xml","toml","yaml","yml"].contains(&ext.as_str()) { return false; }
+    if n.starts_with("s.1.0.cod") {return true;}
     ["config","setting","graphic","video","option","render","display","prefs"].iter().any(|x| n.contains(x))
 }
 fn walk(root: &Path, depth: u8, budget: &mut usize, out: &mut BTreeSet<PathBuf>) {
@@ -234,7 +235,7 @@ pub fn discover(g: &Game, extra: &str) -> Vec<PathBuf> {
         }
     }
     let aliases = match g.id.as_str() {
-        "1938090" | "2519060" | "3595270" => vec!["Call of Duty", "Call of Duty MWIII", "Call of Duty Modern Warfare"],
+        "1938090" | "2519060" | "3595270" => vec!["Call of Duty", "Call of Duty MWIII", "Call of Duty Modern Warfare", "Activision/Call of Duty"],
         "2074920" => vec!["M1"],
         "730" => vec!["Counter-Strike 2"],
         _ => vec![],
@@ -263,7 +264,8 @@ pub fn discover(g: &Game, extra: &str) -> Vec<PathBuf> {
         if p.is_dir() { roots.insert(p); }
     }
     let mut out = BTreeSet::new();
-    for r in roots { let mut budget = 3500; walk(&r, 5, &mut budget, &mut out); }
+    let mut budget=22000;
+    for r in roots {if budget==0{break;}let mut local=budget.min(3500);let initial=local;walk(&r,5,&mut local,&mut out);budget-=initial-local;}
     out.into_iter().take(500).collect()
 }
 pub fn level(s: &Specs, mode: Mode) -> u32 {
@@ -301,7 +303,7 @@ fn make_rules(a:Adapter,s:&Specs,mode:Mode,g:Goals)->Vec<Rule> {
                 rule(&mut r,"ParticleQuality",["very low","low","medium","high"][gpu as usize],&["very low","low","medium","high"]);
             }
             if f[1]||f[3] {rule(&mut r,"ModelQuality",["Low Quality","Low Quality","Medium Quality","High Quality"][cpu as usize],&["Low Quality","Medium Quality","High Quality"]);}
-            if f[2] && s.gpu.to_ascii_lowercase().contains("nvidia") || f[2] && s.gpu.to_ascii_lowercase().contains("rtx") {rule(&mut r,"NvidiaReflex","Enabled",&["Disabled","Enabled","Enabled + boost"]);}
+            if f[2] && (s.gpu.to_ascii_lowercase().contains("nvidia") || s.gpu.to_ascii_lowercase().contains("rtx")) {rule(&mut r,"NvidiaReflex","Enabled",&["Disabled","Enabled","Enabled + boost"]);}
             if f[4] {rule(&mut r,"ResolutionMultiplier",if l==0 {75} else {85},&[]);}
             if f[5] {rule(&mut r,"VideoMemoryScale",if s.vram==0 || s.vram<=6 {"0.650000"} else {"0.750000"},&[]);}
             if f[6] {
@@ -343,6 +345,20 @@ fn make_rules(a:Adapter,s:&Specs,mode:Mode,g:Goals)->Vec<Rule> {
         }
     }
     r
+}
+fn valid_override(r:&Rule,v:&str)->bool {
+    if v.is_empty()||v.len()>64||v.contains(['\n','\r','"','\0',';']) {return false;}
+    if !r.allowed.is_empty(){return r.allowed.contains(&v);}
+    let Ok(n)=v.parse::<f64>() else {return false;};
+    if !n.is_finite(){return false;}
+    match r.key {
+        "MaxFPS"|"MaxFpsInGame"|"FrameRateLimit" => (30.0..=240.0).contains(&n)&&n.fract()==0.0,
+        "MaxFpsInMenu"|"MaxFpsOutOfFocus" => (30.0..=120.0).contains(&n)&&n.fract()==0.0,
+        "ResolutionMultiplier"|"ResolutionPercent"|"sg.ResolutionQuality" => (50.0..=100.0).contains(&n)&&n.fract()==0.0,
+        "VideoMemoryScale" => (0.50..=0.90).contains(&n),
+        "TextureQuality"|"sg.TextureQuality"|"sg.ShadowQuality"|"sg.EffectsQuality"|"sg.PostProcessQuality"|"sg.ViewDistanceQuality"|"sg.FoliageQuality"|"sg.AntiAliasingQuality" => (0.0..=3.0).contains(&n)&&n.fract()==0.0,
+        _ => v==r.target,
+    }
 }
 fn key_base(k:&str,a:Adapter)->Option<&str> {
     if a!=Adapter::Cod23 {return Some(k);}
@@ -406,22 +422,24 @@ fn rewrite(src:&str,unreal:bool,rules:&[(&'static str,String)])->Result<(String,
     let rules:Vec<_>=rules.iter().map(|(key,target)|Rule{key,target:target.clone(),allowed:&[]}).collect();
     rewrite_audit(src,if unreal {Adapter::Unreal} else {Adapter::Bo3},&rules).map(|(a,b,_)|(a,b))
 }
-pub fn preview(g:&Game,p:&Path,s:&Specs,mode:Mode,goals:Goals)->Result<Plan,String> {
+pub fn supported(g:&Game,p:&Path)->bool {adapter(g,p).is_some()}
+pub fn preview_custom(g:&Game,p:&Path,s:&Specs,mode:Mode,goals:Goals,overrides:&[(String,String)])->Result<Plan,String> {
     if s.cpu.trim().is_empty()||s.gpu.trim().is_empty()||s.ram==0||s.threads==0||s.fps==0 {return Err("Complete hardware settings first.".into());}
     let p=fs::canonicalize(p).map_err(|e|e.to_string())?;
     let a=adapter(g,&p).ok_or("No safe write adapter for this file. Research only.")?;
-    let rules=make_rules(a,s,mode,goals);
+    let mut rules=make_rules(a,s,mode,goals);
+    for (key,value) in overrides { if let Some(r)=rules.iter_mut().find(|r|r.key.eq_ignore_ascii_case(key)) {if !valid_override(r,value){return Err(format!("Override outside supported range: {key}"));}r.target=value.clone();}else{return Err(format!("Override is not part of the selected goals for this adapter: {key}"));} }
     if rules.is_empty() {return Err("No supported settings for these goals and this file.".into());}
     let src=text_file(&p,2*1024*1024).map_err(|e|e.to_string())?;
     if src.contains('\0') {return Err("Binary or unsupported encoding.".into());}
     let (after,changes,audit)=rewrite_audit(&src,a,&rules)?;
     Ok(Plan{path:p,before:src.into_bytes(),after:after.into_bytes(),changes,audit})
 }
-fn digest(bytes:&[u8])->[u8;32] {
+pub(crate) fn digest(bytes:&[u8])->[u8;32] {
     use sha2::{Digest,Sha256};
     Sha256::digest(bytes).into()
 }
-fn read_bounded(p:&Path)->Result<Vec<u8>,String> {
+pub(crate) fn read_bounded(p:&Path)->Result<Vec<u8>,String> {
     let f=fs::File::open(p).map_err(|e|e.to_string())?;
     let mut bytes=Vec::new();
     f.take(2*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
@@ -445,15 +463,15 @@ pub fn memory_snapshot()->Option<(usize,usize)> {
     }
     None
 }
-fn unique(p:&Path, tag:&str) -> PathBuf {
+pub(crate) fn unique(p:&Path, tag:&str) -> PathBuf {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut n = p.as_os_str().to_owned(); n.push(format!(".{tag}.{}.{t}",std::process::id())); PathBuf::from(n)
 }
-fn write_new(p:&Path, data:&[u8]) -> io::Result<()> {
+pub(crate) fn write_new(p:&Path, data:&[u8]) -> io::Result<()> {
     let mut f = fs::OpenOptions::new().create_new(true).write(true).open(p)?;
     f.write_all(data)?; f.sync_all()
 }
-fn replace(p:&Path, expected:&[u8], bytes:&[u8]) -> Result<(),String> {
+pub(crate) fn replace(p:&Path, expected:&[u8], bytes:&[u8]) -> Result<(),String> {
     let tmp=unique(p,"ogtmp");
     let result=(|| -> io::Result<()> {
         write_new(&tmp,bytes)?;
@@ -472,6 +490,11 @@ pub fn apply(plan:Plan) -> Result<Undo,String> {
     replace(&plan.path,&plan.before,&plan.after).map_err(|e|format!("{e}; backup: {}",backup.display()))?;
     if read_bounded(&plan.path)? != plan.after {return Err(format!("Verification failed; backup: {}",backup.display()));}
     Ok(Undo{path:plan.path,backup,before_hash:digest(&plan.before),after_hash:digest(&plan.after)})
+}
+pub fn check_restore(u:&Undo)->Result<(),String>{
+    if digest(&read_bounded(&u.backup)?)!=u.before_hash{return Err("Backup changed; restore refused.".into());}
+    if digest(&read_bounded(&u.path)?)!=u.after_hash{return Err("Current config changed; restore refused.".into());}
+    Ok(())
 }
 pub fn restore(u:&Undo) -> Result<(),String> {
     let original=read_bounded(&u.backup)?;
@@ -554,6 +577,12 @@ mod tests {
         fs::write(&p,b"external").unwrap();assert!(restore(&u).is_err());assert_eq!(fs::read(&p).unwrap(),b"external");
         fs::write(&p,b"new").unwrap();fs::write(&u.backup,b"tampered").unwrap();assert!(restore(&u).is_err());assert_eq!(fs::read(&p).unwrap(),b"new");
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test] fn override_bounds() {
+        let r=Rule{key:"VideoMemoryScale",target:"0.75".into(),allowed:&[]};
+        assert!(valid_override(&r,"0.80"));assert!(!valid_override(&r,"1.5"));assert!(!valid_override(&r,"NaN"));
+        let r=Rule{key:"VSync",target:"disabled".into(),allowed:&["disabled","100%"]};
+        assert!(valid_override(&r,"100%"));assert!(!valid_override(&r,"true"));assert!(!valid_override(&r,"disabled\nbad"));
     }
     #[test] fn backup_roundtrip() { let dir=std::env::temp_dir().join(format!("og-test-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())); fs::create_dir(&dir).unwrap(); let p=dir.join("config.ini"); fs::write(&p,b"old").unwrap(); let plan=Plan{path:p.clone(),before:b"old".to_vec(),after:b"new".to_vec(),changes:vec!["fixture".into()],audit:Audit::default()}; let u=apply(plan).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"new"); restore(&u).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"old"); fs::remove_dir_all(dir).unwrap(); }
 }
