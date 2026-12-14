@@ -1,22 +1,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod core;
-use core::{Game, Mode, Plan, Specs, Undo};
+use core::{Game, Goals, Mode, Plan, Specs, Undo};
 use eframe::egui;
 use std::{path::PathBuf, sync::mpsc::{self, Receiver, Sender}, thread, time::Instant};
 
 enum Event { Games(Vec<Game>,usize,u128), Hardware(Result<Specs,String>), Files(Vec<PathBuf>,u128), Web(Result<String,String>), Preview(Result<Plan,String>), Applied(Result<Undo,String>), Restored(Result<(),String>) }
 struct App {
     tx:Sender<Event>, rx:Receiver<Event>, busy:bool, games:Vec<Game>, selected:Option<usize>, filter:String,
-    extra_steam:String, extra_config:String, specs:Specs, mode:Mode, files:Vec<PathBuf>, file:Option<usize>,
-    plan:Option<Plan>, undo:Option<Undo>, closed:bool, web:String, status:String, settings:bool,
+    extra_steam:String, extra_config:String, specs:Specs, mode:Mode, goals:Goals, files:Vec<PathBuf>, file:Option<usize>,
+    plan:Option<Plan>, undo:Option<Undo>, closed:bool, web:String, status:String, settings:bool, names:Vec<String>, visible:Vec<usize>, startup:Option<Instant>, first_frame_ms:Option<u128>,
 }
 impl App {
-    fn new(cc:&eframe::CreationContext<'_>)->Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+    fn new(cc:&eframe::CreationContext<'_>,start:Instant)->Self {
+        let mut style=(*cc.egui_ctx.style()).clone();
+        style.spacing.item_spacing=egui::vec2(8.0,8.0);
+        style.spacing.button_padding=egui::vec2(12.0,7.0);
+        style.visuals=egui::Visuals::dark();
+        style.visuals.selection.bg_fill=egui::Color32::from_rgb(36,86,115);
+        cc.egui_ctx.set_style(style);
         let (tx,rx)=mpsc::channel();
-        let mut a=Self{tx,rx,busy:false,games:vec![],selected:None,filter:String::new(),extra_steam:String::new(),extra_config:String::new(),specs:Specs{fps:144,..Default::default()},mode:Mode::Balanced,files:vec![],file:None,plan:None,undo:None,closed:false,web:String::new(),status:String::new(),settings:false};
+        let mut a=Self{tx,rx,busy:false,games:vec![],selected:None,filter:String::new(),extra_steam:String::new(),extra_config:String::new(),specs:Specs{fps:144,..Default::default()},mode:Mode::Balanced,goals:Goals::default(),files:vec![],file:None,plan:None,undo:None,closed:false,web:String::new(),status:String::new(),settings:false,names:vec![],visible:vec![],startup:Some(start),first_frame_ms:None};
         a.scan(&cc.egui_ctx); a
     }
+    fn refilter(&mut self){let f=self.filter.to_lowercase();self.visible=self.names.iter().enumerate().filter_map(|(i,n)|n.contains(&f).then_some(i)).collect();}
     fn task<F:FnOnce()->Event+Send+'static>(&mut self,ctx:&egui::Context,label:&str,f:F) {
         self.busy=true; self.status=label.into();
         let tx=self.tx.clone(); let ctx=ctx.clone();
@@ -42,13 +48,16 @@ impl App {
         while let Ok(event)=self.rx.try_recv() {
             self.busy=false;
             match event {
-                Event::Games(g,n,ms)=>{self.status=format!("{} entries across {n} Steam libraries in {ms} ms",g.len()); self.games=g;}
+                Event::Games(g,n,ms)=>{self.status=format!("{} entries across {n} Steam libraries in {ms} ms",g.len()); self.games=g;self.names=self.games.iter().map(|g|g.name.to_lowercase()).collect();self.refilter();}
                 Event::Hardware(Ok(mut s))=>{s.fps=self.specs.fps;self.specs=s;self.plan=None;self.status="Hardware detected. Review GPU and VRAM; enter missing values.".into();}
                 Event::Hardware(Err(e))=>self.status=e,
                 Event::Files(f,ms)=>{self.status=format!("{} candidates in {ms} ms. Select the correct file.",f.len());self.files=f;if self.files.is_empty(){self.web(ctx);}}
                 Event::Web(Ok(w))=>{self.web=w;self.status="Research returned. Verify title and location; paste a local path and scan again.".into();}
                 Event::Web(Err(e))=>self.status=format!("Online lookup failed: {e}. Use browser search."),
-                Event::Preview(Ok(p))=>{self.status=format!("{} proposed changes. Review before applying.",p.changes.len());self.plan=Some(p);}
+                Event::Preview(Ok(p))=>{
+                    self.status=if !p.changes.is_empty(){format!("{} settings differ from selected profile.",p.changes.len())}else if p.audit.matched==0{"No requested keys found; not verified.".into()}else if p.audit.missing.is_empty(){"Already matches profile. No write needed.".into()}else{"Present settings match; some keys unavailable.".into()};
+                    self.plan=Some(p);
+                }
                 Event::Preview(Err(e))=>{self.status=e;self.plan=None;}
                 Event::Applied(Ok(u))=>{self.status=format!("Applied. Backup: {}",u.backup.display());self.undo=Some(u);self.plan=None;self.closed=false;}
                 Event::Applied(Err(e))=>self.status=e,
@@ -61,10 +70,11 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame) {
         self.drain(ctx);
+        if let Some(t)=self.startup.take(){self.first_frame_ms=Some(t.elapsed().as_millis());}
         egui::TopBottomPanel::top("header").show(ctx,|ui|{ui.horizontal(|ui|{
-            ui.heading("OPTIMIZED GAMES"); ui.label("V1.0 • Experimental");
+            ui.heading("Optimized Games"); ui.label("V1.1");
             if ui.button("Settings").clicked(){self.settings=!self.settings;}
-            if self.busy {ui.spinner();}
+            if self.busy {ui.spinner();} if let Some(ms)=self.first_frame_ms{ui.small(format!("First UI update: {ms} ms"));}
         });ui.label(&self.status);});
         egui::SidePanel::left("library").default_width(290.0).show(ctx,|ui|{
             ui.heading("Steam library");
@@ -73,12 +83,13 @@ impl eframe::App for App {
                 ui.label("Extra Steam or library root (optional)");
                 ui.text_edit_singleline(&mut self.extra_steam);
                 ui.separator();
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search games"));
-                let filter=self.filter.to_lowercase();
+                if ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search games")).changed(){self.refilter();}
+                ui.small(format!("{} installed entries",self.games.len()));
                 let mut select=None;
-                egui::ScrollArea::vertical().show(ui,|ui|{
-                    for (i,g) in self.games.iter().enumerate(){
-                        if g.name.to_lowercase().contains(&filter) && ui.selectable_label(self.selected==Some(i),&g.name).clicked(){select=Some(i);}
+                egui::ScrollArea::vertical().show_rows(ui,30.0,self.visible.len(),|ui,range|{
+                    for row in range {
+                        let i=self.visible[row]; let g=&self.games[i];
+                        if ui.selectable_label(self.selected==Some(i),&g.name).clicked(){select=Some(i);}
                     }
                 });
                 if let Some(i)=select {self.selected=Some(i);self.extra_config.clear();self.discover(ctx);}
@@ -103,12 +114,28 @@ impl eframe::App for App {
                     ui.separator();
                 }
                 if let Some(g)=self.game(){
-                    ui.heading(&g.name);ui.label(format!("Steam AppID {} • {}",g.id,g.dir.display()));
+                    ui.heading(&g.name);ui.small(format!("Steam AppID {} • {}",g.id,g.dir.display()));
                     ui.add_enabled_ui(!self.busy,|ui|{
                         let old=self.mode;
                         ui.horizontal(|ui|{ui.selectable_value(&mut self.mode,Mode::Performance,"Performance");ui.selectable_value(&mut self.mode,Mode::Balanced,"Balanced");ui.selectable_value(&mut self.mode,Mode::Quality,"Quality");});
                         if old!=self.mode{self.plan=None;}
-                        ui.label(format!("Estimated quality tier: {}/3",core::level(&self.specs,self.mode)));
+                        ui.label(format!("Hardware quality tier: {}/3",core::level(&self.specs,self.mode)));
+                        if self.specs.cpu.is_empty(){ui.label("Hardware not configured. Open Settings before checking.");}
+                        ui.separator();
+                        ui.heading("01  Optimization goals");
+                        ui.horizontal(|ui|{
+                            if ui.button("Competitive").clicked(){self.goals=Goals([true,true,true,true,true,true,true,false,true,true,true]);self.mode=Mode::Performance;self.plan=None;}
+                            if ui.button("Balanced").clicked(){self.goals=Goals::default();self.mode=Mode::Balanced;self.plan=None;}
+                            if ui.button("Visual quality").clicked(){self.goals=Goals([true,true,false,false,false,false,true,false,true,false,false]);self.mode=Mode::Quality;self.plan=None;}
+                            if ui.button("Clear").clicked(){self.goals=Goals([false;11]);self.plan=None;}
+                        });
+                        let previous=self.goals;
+                        for (i,(title,desc)) in core::GOALS.iter().enumerate(){
+                            ui.horizontal_wrapped(|ui|{ui.checkbox(&mut self.goals.0[i],*title);ui.weak(*desc);});
+                        }
+                        if previous!=self.goals{self.plan=None;self.closed=false;}
+                        ui.small("Some goals have no adapter for this game. Only existing supported settings are changed. Workload goals override shared quality settings.");
+                        ui.separator();ui.heading("02  Configuration files");
                         ui.horizontal(|ui|{if ui.button("Find configurations").clicked(){self.discover(ctx);} if ui.button("Research online").clicked(){self.web(ctx);}
                             if ui.button("Search web in browser").clicked(){let q=format!("{} PC graphics configuration file location",g.name);let encoded:String=q.bytes().map(|b|if b.is_ascii_alphanumeric(){(b as char).to_string()}else{format!("%{b:02X}")}).collect::<Vec<_>>().join("");ctx.open_url(egui::OpenUrl::new_tab(format!("https://www.google.com/search?q={encoded}"))); }
                         });
@@ -117,21 +144,28 @@ impl eframe::App for App {
                         ui.separator();
                         ui.strong("Configuration candidates");
                         for (i,p) in self.files.iter().enumerate(){
-                            if ui.selectable_label(self.file==Some(i),p.display().to_string()).clicked(){self.file=Some(i);self.plan=None;self.closed=false;}
+                            if ui.selectable_label(self.file==Some(i),p.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(p.display().to_string()).clicked(){self.file=Some(i);self.plan=None;self.closed=false;}
                         }
-                        if ui.add_enabled(self.file.is_some(),egui::Button::new("Optimize game • preview")).clicked(){
+                        if let Some(p)=self.file.and_then(|i|self.files.get(i)){ui.small(p.display().to_string());}
+                        ui.separator();ui.heading("03  Configuration health");
+                        if ui.add_enabled(self.file.is_some(),egui::Button::new("Check / optimize game")).clicked(){
                             if let Some(p)=self.file.and_then(|i|self.files.get(i)).cloned(){
-                                let s=self.specs.clone();let m=self.mode;self.plan=None;
-                                self.task(ctx,"Preparing safe configuration preview...",move||Event::Preview(core::preview(&g,&p,&s,m)));
+                                let s=self.specs.clone();let m=self.mode;let goals=self.goals;self.plan=None;self.closed=false;
+                                self.task(ctx,"Preparing safe configuration preview...",move||Event::Preview(core::preview(&g,&p,&s,m,goals)));
                             }
                         }
                         if let Some(p)=&self.plan {
-                            ui.separator();ui.strong("Proposed changes");ui.label(p.path.display().to_string());
-                            for c in &p.changes{ui.monospace(c);}
+                            ui.separator();ui.strong("Profile comparison");
+                            let present=p.audit.matched+p.changes.len();
+                            ui.label(format!("{} matching  |  {} different  |  {} unavailable  |  {} requested",p.audit.matched,p.changes.len(),p.audit.missing.len(),p.audit.total));
+                            if present>0 {ui.add(egui::ProgressBar::new(p.audit.matched as f32/present as f32).text("Present settings matching profile"));}
+                            if !p.audit.missing.is_empty(){ui.collapsing("Unavailable settings (left untouched)",|ui|{for k in &p.audit.missing{ui.monospace(k);}});}
+                            if p.changes.is_empty(){ui.label("No changes to apply.");}else{ui.strong("Proposed changes");for c in &p.changes{ui.monospace(c);}}
+                            ui.small("This is configuration compliance, not an FPS or latency benchmark.");
                         }
                         ui.checkbox(&mut self.closed,"I closed the game and confirmed the selected file belongs to it.");
-                        if ui.add_enabled(self.closed && self.plan.is_some(),egui::Button::new("Apply with backup")).clicked(){
-                            if let Some(p)=self.plan.clone(){self.task(ctx,"Saving backup and applying...",move||Event::Applied(core::apply(p)));}
+                        if ui.add_enabled(self.closed && self.plan.as_ref().is_some_and(|p|!p.changes.is_empty()),egui::Button::new("Apply with backup")).clicked(){
+                            if let Some(p)=self.plan.take(){self.task(ctx,"Saving backup and applying...",move||Event::Applied(core::apply(p)));}
                         }
                     });
                 } else {ui.heading("Select a Steam game");ui.label("Open Settings to detect or enter your computer specifications.");}
@@ -146,6 +180,7 @@ impl eframe::App for App {
     }
 }
 fn main()->eframe::Result<()> {
+    let start=Instant::now();
     let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1120.0,760.0]).with_min_inner_size([800.0,540.0]),vsync:true,..Default::default()};
-    eframe::run_native("Optimized Games",options,Box::new(|cc|Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Optimized Games",options,Box::new(move|cc|Ok(Box::new(App::new(cc,start)))))
 }

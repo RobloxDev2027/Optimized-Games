@@ -1,10 +1,10 @@
-# Optimized Games — V1.0.0
+# Optimized Games — V1.1.0
 
 Experimental Windows x64 native Rust desktop application. No administrator privileges required for normal use. No browser runtime, game injection, registry edits, game executable patches, or downloaded configuration scripts.
 
 ## Test build
 
-Open [GitHub Actions](https://github.com/RobloxDev2027/Optimized-Games/actions), select a successful **Windows V1** run and download the Windows x64 artifact. Extract the ZIP and run Optimized-Games-v1.exe. The executable is unsigned. If no successful build exists, use the source build below.
+Open [GitHub Actions](https://github.com/RobloxDev2027/Optimized-Games/actions), select a successful **Windows V1.1** run and download the Windows x64 artifact. Extract the ZIP and run Optimized-Games-v1.1.exe. The executable is unsigned. If no successful build exists, use the source build below.
 
 Requires Windows 10/11, a working OpenGL driver, Steam, and the Visual C++ runtime if not already installed.
 
@@ -30,7 +30,7 @@ Output: target/release/optimized-games.exe.
 
 - Black Ops III (Steam AppID 311210): exact players/config.ini path; supported existing integer graphics values and FPS cap only.
 - Unreal Engine GameUserSettings.ini: existing integer keys in [ScalabilityGroups] only; confirm the file belongs to the selected game. No arbitrary engine commands.
-- Other INI, CST, TXT, VDF, CFG, XML, JSON and related files: discovery/research only. MWIII and CS2 have discovery aliases but not write adapters. Shared Call of Duty HQ manifests can represent multiple titles.
+- Other INI, CST, TXT, VDF, CFG, XML, JSON and related files: discovery/research only. MWIII has a versioned CST adapter; CS2 remains discovery-only. Shared Call of Duty HQ manifests can represent multiple titles.
 - UTF-8 text only; no new keys, no duplicate keys, no blind replacement, no save files, no game executable changes. No automatic config imports.
 
 ## Limitations
@@ -43,3 +43,11 @@ V1 does not benchmark games, guarantee FPS, enumerate every possible config loca
 - BO3 config example: https://steamcommunity.com/app/311210/discussions/0/405693392908701310/
 - Unreal scalability: https://dev.epicgames.com/documentation/unreal-engine/scalability-reference-for-unreal-engine
 - eframe: https://docs.rs/eframe/0.31.1/eframe/
+
+
+## V1.1 update
+- MWIII / Call of Duty HQ: existing keys in options.4.cod23.cst and BR/MP/SP variants under players, using the numeric version suffix. Preview each file individually. No newer COD format support yet.
+- Eleven independent goals with inline effects and tradeoffs. Three quick profiles. Goals unsupported by an adapter may have no effect. The color option chooses SDR sRGB only on supported MWIII settings; it is opt-in. Reflex requires NVIDIA hardware. No network tuning or guaranteed performance improvements.
+- Configuration health reports matching, differing, and unavailable keys; missing keys are not inserted. No write or backup for an already-matching file. Unrecognized values and duplicate target keys stop the preview. Exact original bytes and comments are preserved outside selected values.
+- Cached game-name filtering and virtualized visible rows reduce UI work for large libraries. Applying transfers the preview buffer instead of cloning it. First UI update timing is displayed; actual startup and working-set improvements still need Windows measurements.
+- Sources: https://jordantbh.tv/cod/mw3/settings/pc/configuration/ and https://es.scribd.com/document/793380630/options-4-cod23 (community config example; actual versions vary).

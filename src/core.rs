@@ -6,8 +6,34 @@ pub struct Game { pub id: String, pub name: String, pub dir: PathBuf, pub librar
 pub struct Specs { pub cpu: String, pub gpu: String, pub ram: u32, pub threads: u32, pub vram: u32, pub fps: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Performance, Balanced, Quality }
+pub const GOALS: [(&str,&str); 11] = [
+    ("Frame rate target","Set a gameplay FPS cap. Does not generate extra FPS."),
+    ("Graphics quality","Adjust shadows, effects and textures to the selected hardware tier."),
+    ("Lower render latency","Enable supported NVIDIA Reflex or lower render queue depth. Does not change internet ping."),
+    ("CPU workload","Reduce scene/model complexity. May reduce detail; worker count is preserved."),
+    ("GPU workload","Reduce costly shadows, effects and internal resolution. May soften the image."),
+    ("VRAM pressure","Reduce texture allocation and, where supported, memory budget. May increase streaming."),
+    ("Visual clarity","Reduce blur and increase texture filtering where supported. May cost some FPS."),
+    ("SDR color output","Select sRGB for a compatible SDR display. Does not calibrate HDR or change saturation."),
+    ("Menu / background FPS","Limit non-gameplay FPS to lower heat and resource use."),
+    ("Disable VSync","Reduce possible synchronization delay; can introduce tearing."),
+    ("Frame generation off","Avoid added interpolation latency in supported MWIII configurations; displayed FPS may fall."),
+];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Goals(pub [bool; 11]);
+impl Default for Goals { fn default()->Self { Self([true,true,false,false,false,false,false,false,false,false,false]) } }
+#[derive(Clone,Debug,Default)]
+pub struct Audit { pub matched:usize, pub missing:Vec<String>, pub total:usize }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Adapter { Bo3, Unreal, Cod23 }
+#[derive(Clone,Debug)]
+struct Rule { key:&'static str, target:String, allowed:&'static [&'static str] }
+fn rule(r:&mut Vec<Rule>,key:&'static str,target:impl ToString,allowed:&'static [&'static str]) {
+    let target=target.to_string();
+    if let Some(x)=r.iter_mut().find(|x|x.key==key) { x.target=target; x.allowed=allowed; } else { r.push(Rule{key,target,allowed}); }
+}
 #[derive(Clone, Debug)]
-pub struct Plan { pub path: PathBuf, pub before: Vec<u8>, pub after: Vec<u8>, pub changes: Vec<String> }
+pub struct Plan { pub path: PathBuf, pub before: Vec<u8>, pub after: Vec<u8>, pub changes: Vec<String>, pub audit: Audit }
 #[derive(Clone, Debug)]
 pub struct Undo { pub plan: Plan, pub backup: PathBuf }
 
@@ -206,62 +232,146 @@ pub fn level(s: &Specs, mode: Mode) -> u32 {
     let base: u32 = if s.ram >= 16 && s.threads >= 8 && (known_high || s.vram >= 12) { 3 } else if s.ram >= 12 && s.threads >= 6 && (known_mid || s.vram >= 6) { 2 } else { 1 };
     match mode { Mode::Performance => base.saturating_sub(1), Mode::Balanced => base, Mode::Quality => (base+1).min(3) }
 }
-fn rules(g: &Game, p: &Path, s: &Specs, mode: Mode) -> Option<(bool, Vec<(&'static str, String)>)> {
-    let n = p.file_name()?.to_str()?.to_ascii_lowercase();
-    let l = level(s, mode);
-    let fps = s.fps.clamp(30, 240);
-    if g.id == "311210" && n == "config.ini" && fs::canonicalize(p).ok()? == fs::canonicalize(g.dir.join("players/config.ini")).ok()? {
-        return Some((false, vec![("MaxFPS",fps.to_string()),("TextureQuality",(3-l).to_string()),("ShadowFiltering",if l>=2 {"1"} else {"0"}.into()),("SpotShadowTextureSize",(512u32 << l.min(2)).to_string()),("OmniShadowTextureSize",(128u32 << l.min(2)).to_string()),("VolumetricLightingEnabled",if l>=3 {"1"} else {"0"}.into())]));
+fn adapter(g:&Game,p:&Path)->Option<Adapter> {
+    let n=p.file_name()?.to_str()?.to_ascii_lowercase();
+    if g.id=="311210" && n=="config.ini" && fs::canonicalize(p).ok()?==fs::canonicalize(g.dir.join("players/config.ini")).ok()? {return Some(Adapter::Bo3);}
+    if ["1938090","2519060"].contains(&g.id.as_str()) && ["options.4.cod23.cst","options.br.4.cod23.cst","options.mp.4.cod23.cst","options.sp.4.cod23.cst"].contains(&n.as_str()) && p.parent()?.file_name()?.to_str()?.eq_ignore_ascii_case("players") {
+        return Some(Adapter::Cod23);
     }
-    if n == "gameusersettings.ini" {
-        return Some((true, vec![("sg.ShadowQuality",l.saturating_sub(1).to_string()),("sg.EffectsQuality",l.to_string()),("sg.PostProcessQuality",l.saturating_sub(1).to_string()),("sg.TextureQuality",l.to_string()),("sg.FoliageQuality",l.saturating_sub(1).to_string()),("sg.ViewDistanceQuality",l.max(1).to_string())]));
-    }
+    if n=="gameusersettings.ini" {return Some(Adapter::Unreal);}
     None
 }
-fn rewrite(src: &str, unreal: bool, rules: &[(&str,String)]) -> Result<(String,Vec<String>),String> {
-    let mut section = String::new();
-    let mut output = String::with_capacity(src.len());
-    let mut changes = Vec::new();
-    let mut seen = HashSet::new();
+fn make_rules(a:Adapter,s:&Specs,mode:Mode,g:Goals)->Vec<Rule> {
+    let mut r=Vec::new(); let f=g.0;
+    let l=level(s,mode);
+    let gpu=if f[4] {l.saturating_sub(1).min(1)} else {l};
+    let cpu=if f[3] {l.saturating_sub(1).min(1)} else {l};
+    let tex=if f[5] {l.min(1)} else {l};
+    let fps=s.fps.clamp(30,240);
+    let boolean=&["true","false"];
+    match a {
+        Adapter::Cod23=>{
+            if f[0] {rule(&mut r,"CapFps","true",boolean);rule(&mut r,"MaxFpsInGame",fps,&[]);}
+            if f[1]||f[5] {rule(&mut r,"TextureQuality",3-tex,&[]);}
+            if f[1]||f[4] {
+                rule(&mut r,"ShadowQuality",["Very_Low","Low","Medium","High"][gpu as usize],&["Very_Low","Low","Medium","High","Very_High"]);
+                rule(&mut r,"VolumetricQuality",["QUALITY_LOW","QUALITY_LOW","QUALITY_MEDIUM","QUALITY_HIGH"][gpu as usize],&["QUALITY_LOW","QUALITY_MEDIUM","QUALITY_HIGH"]);
+                rule(&mut r,"SSRMode",if gpu>=3 {"Deferred HQ"} else if gpu>=2 {"Deferred LQ"} else {"Off"},&["Off","Deferred LQ","Deferred HQ"]);
+                rule(&mut r,"ParticleQuality",["very low","low","medium","high"][gpu as usize],&["very low","low","medium","high"]);
+            }
+            if f[1]||f[3] {rule(&mut r,"ModelQuality",["Low Quality","Low Quality","Medium Quality","High Quality"][cpu as usize],&["Low Quality","Medium Quality","High Quality"]);}
+            if f[2] && s.gpu.to_ascii_lowercase().contains("nvidia") || f[2] && s.gpu.to_ascii_lowercase().contains("rtx") {rule(&mut r,"NvidiaReflex","Enabled",&["Disabled","Enabled","Enabled + boost"]);}
+            if f[4] {rule(&mut r,"ResolutionMultiplier",if l==0 {75} else {85},&[]);}
+            if f[5] {rule(&mut r,"VideoMemoryScale",if s.vram==0 || s.vram<=6 {"0.650000"} else {"0.750000"},&[]);}
+            if f[6] {
+                rule(&mut r,"DepthOfField","false",boolean);
+                rule(&mut r,"EnableVelocityBasedBlur","false",boolean);
+                rule(&mut r,"TextureFilter","TEXTURE_FILTER_ANISO16X",&["TEXTURE_FILTER_NEAREST","TEXTURE_FILTER_LINEAR","TEXTURE_FILTER_ANISO2X","TEXTURE_FILTER_ANISO4X","TEXTURE_FILTER_ANISO8X","TEXTURE_FILTER_ANISO16X","TEXTURE_FILTER_CMP"]);
+            }
+            if f[7] {rule(&mut r,"DisplayGamma","BT709_sRGB",&["BT709_sRGB","BT709_BT1886"]);}
+            if f[8] {rule(&mut r,"MaxFpsInMenu",60,&[]);rule(&mut r,"MaxFpsOutOfFocus",30,&[]);}
+            if f[9] {rule(&mut r,"VSync","disabled",&["disabled","100%","50%","33%","25%"]);}
+            if f[10] {rule(&mut r,"DLSSFrameGeneration","false",boolean);rule(&mut r,"FSRFrameInterpolation","false",boolean);}
+        }
+        Adapter::Bo3=>{
+            if f[0] {rule(&mut r,"MaxFPS",fps,&[]);}
+            if f[1]||f[5] {rule(&mut r,"TextureQuality",3-tex,&[]);}
+            if f[1]||f[4] {
+                rule(&mut r,"ShadowFiltering",u32::from(gpu>=2),&[]);
+                rule(&mut r,"SpotShadowTextureSize",512u32<<gpu.min(2),&[]);
+                rule(&mut r,"OmniShadowTextureSize",128u32<<gpu.min(2),&[]);
+                rule(&mut r,"VolumetricLightingEnabled",u32::from(gpu>=3),&[]);
+            }
+            if f[2] {rule(&mut r,"MaxFrameLatency",1,&[]);}
+            if f[4] {rule(&mut r,"ResolutionPercent",if l==0 {75} else {85},&[]);}
+            if f[6] {rule(&mut r,"MotionBlur","Off",&["Off","Auto","On"]);}
+            if f[9] {rule(&mut r,"Vsync",0,&[]);}
+        }
+        Adapter::Unreal=>{
+            if f[0] {rule(&mut r,"FrameRateLimit",format!("{fps}.000000"),&[]);}
+            if f[1]||f[4] {
+                rule(&mut r,"sg.ShadowQuality",gpu.saturating_sub(1),&[]);
+                rule(&mut r,"sg.EffectsQuality",gpu,&[]);
+                rule(&mut r,"sg.PostProcessQuality",gpu.saturating_sub(1),&[]);
+            }
+            if f[1]||f[3] {rule(&mut r,"sg.ViewDistanceQuality",cpu,&[]);rule(&mut r,"sg.FoliageQuality",cpu.saturating_sub(1),&[]);}
+            if f[1]||f[5] {rule(&mut r,"sg.TextureQuality",tex,&[]);}
+            if f[4] {rule(&mut r,"sg.ResolutionQuality","85.0",&[]);}
+            if f[6] {rule(&mut r,"sg.AntiAliasingQuality",l.max(1),&[]);}
+            if f[9] {rule(&mut r,"bUseVSync","False",boolean);}
+        }
+    }
+    r
+}
+fn key_base(k:&str,a:Adapter)->Option<&str> {
+    if a!=Adapter::Cod23 {return Some(k);}
+    let (base,version)=k.split_once(':')?;
+    let (major,minor)=version.split_once('.')?;
+    if major.is_empty()||minor.is_empty()||!major.bytes().all(|c|c.is_ascii_digit())||!minor.bytes().all(|c|c.is_ascii_digit()) {return None;}
+    Some(base)
+}
+fn values_equal(old:&str,r:&Rule)->Result<bool,String> {
+    if !r.allowed.is_empty() {
+        if !r.allowed.iter().any(|x|x.eq_ignore_ascii_case(old)) {return Err(format!("Unsupported value for {}: {old}",r.key));}
+        return Ok(old.eq_ignore_ascii_case(&r.target));
+    }
+    let a=old.parse::<f64>().map_err(|_|format!("Invalid number for {}",r.key))?;
+    let b=r.target.parse::<f64>().map_err(|_|format!("Invalid target for {}",r.key))?;
+    if !a.is_finite()||!b.is_finite()||a<0.0 {return Err(format!("Invalid numeric range for {}",r.key));}
+    if !["VideoMemoryScale","FrameRateLimit","sg.ResolutionQuality"].contains(&r.key) && a.fract()!=0.0 {return Err(format!("Expected integer for {}",r.key));}
+    Ok(a==b)
+}
+fn rewrite_audit(src:&str,a:Adapter,rules:&[Rule])->Result<(String,Vec<String>,Audit),String> {
+    let mut section=String::new(); let mut output=String::with_capacity(src.len()); let mut changes=Vec::new(); let mut seen=HashSet::new();let mut matched=0;
     for line in src.split_inclusive('\n') {
-        let body = line.trim_end_matches(['\r','\n']);
-        let end = &line[body.len()..];
-        let trimmed = body.trim().trim_start_matches('\u{feff}');
-        if trimmed.starts_with('[') && trimmed.ends_with(']') { section = trimmed.to_ascii_lowercase(); }
-        if (!unreal || section == "[scalabilitygroups]") && !trimmed.starts_with([';', '#', '/']) {
-            if let Some((left,right)) = body.split_once('=') {
-                let k = left.trim().trim_start_matches('\u{feff}');
-                if let Some((_,new)) = rules.iter().find(|(key,_)| k.eq_ignore_ascii_case(key)) {
-                    if !seen.insert(k.to_ascii_lowercase()) { return Err(format!("Duplicate setting: {k}")); }
-                    let leading = &right[..right.len()-right.trim_start().len()];
-                    let raw = right.trim_start();
-                    let len = if unreal { raw.find(|c:char| !c.is_ascii_digit()).unwrap_or(raw.len()) } else {
-                        if !raw.starts_with('"') { return Err(format!("Unrecognized value for {k}")); }
-                        raw[1..].find('"').map(|i| i+2).ok_or_else(|| format!("Unclosed value for {k}"))?
-                    };
-                    let old = &raw[..len];
-                    let suffix = &raw[len..];
-                    if old.trim_matches('"').is_empty() || !old.trim_matches('"').chars().all(|c| c.is_ascii_digit()) || (!suffix.trim().is_empty() && !suffix.trim_start().starts_with(';') && !suffix.trim_start().starts_with("//")) { return Err(format!("Unexpected syntax for {k}")); }
-                    let new = if unreal { new.clone() } else { format!("\"{new}\"") };
-                    if old != new { changes.push(format!("{k}: {old} -> {new}")); }
-                    output.push_str(&format!("{left}={leading}{new}{suffix}{end}"));
-                    continue;
+        let body=line.trim_end_matches(['\r','\n']);let end=&line[body.len()..];let trimmed=body.trim().trim_start_matches('\u{feff}');
+        if trimmed.starts_with('[')&&trimmed.ends_with(']') {section=trimmed.to_ascii_lowercase();}
+        if !trimmed.starts_with([';','#','/']) {
+            if let Some((left,right))=body.split_once('=') {
+                let k=left.trim().trim_start_matches('\u{feff}');
+                if let Some(base)=key_base(k,a) {
+                    let valid=a!=Adapter::Unreal||if base.to_ascii_lowercase().starts_with("sg.") {section=="[scalabilitygroups]"} else {section=="[/script/engine.gameusersettings]"};
+                    if let Some(r)=rules.iter().find(|r|valid&&base.eq_ignore_ascii_case(r.key)) {
+                        if !seen.insert(r.key) {return Err(format!("Duplicate setting: {k}"));}
+                        let raw=right.trim_start();let leading=&right[..right.len()-raw.len()];
+                        let len=if a==Adapter::Unreal {raw.find(|c:char|c.is_whitespace()||c==';'||c=='/').unwrap_or(raw.len())} else {
+                            if !raw.starts_with('"') {return Err(format!("Expected quoted value: {k}"));}
+                            raw[1..].find('"').map(|i|i+2).ok_or_else(||format!("Unclosed value: {k}"))?
+                        };
+                        let old=&raw[..len];let suffix=&raw[len..];
+                        if !suffix.trim().is_empty()&&!suffix.trim_start().starts_with(';')&&!suffix.trim_start().starts_with("//") {return Err(format!("Unexpected syntax: {k}"));}
+                        let val=if a==Adapter::Unreal {old} else {&old[1..old.len()-1]};
+                        if values_equal(val,r)? {matched+=1;output.push_str(line);}
+                        else {
+                            let new=if a==Adapter::Unreal {r.target.clone()} else {format!("\"{}\"",r.target)};
+                            changes.push(format!("{k}: {old} -> {new}"));
+                            output.push_str(&format!("{left}={leading}{new}{suffix}{end}"));
+                        }
+                        continue;
+                    }
                 }
             }
         }
         output.push_str(line);
     }
-    Ok((output,changes))
+    let missing=rules.iter().filter(|r|!seen.contains(r.key)).map(|r|r.key.into()).collect();
+    Ok((output,changes,Audit{matched,missing,total:rules.len()}))
 }
-pub fn preview(g: &Game, p: &Path, s: &Specs, mode: Mode) -> Result<Plan,String> {
-    if s.cpu.trim().is_empty() || s.gpu.trim().is_empty() || s.ram == 0 || s.threads == 0 || s.fps == 0 { return Err("Complete CPU, GPU, RAM, threads and FPS settings first.".into()); }
-    let p = fs::canonicalize(p).map_err(|e|e.to_string())?;
-    let (ue,rules) = rules(g,&p,s,mode).ok_or("Discovered file, but no safe write adapter yet. Research only.")?;
-    let src = text_file(&p,2*1024*1024).map_err(|e|e.to_string())?;
-    if src.contains('\0') { return Err("Binary or unsupported encoding.".into()); }
-    let (after,changes) = rewrite(&src,ue,&rules)?;
-    if changes.is_empty() { return Err("No supported settings need changing, or none were found.".into()); }
-    Ok(Plan { path:p,before:src.into_bytes(),after:after.into_bytes(),changes })
+#[cfg(test)]
+fn rewrite(src:&str,unreal:bool,rules:&[(&'static str,String)])->Result<(String,Vec<String>),String> {
+    let rules:Vec<_>=rules.iter().map(|(key,target)|Rule{key,target:target.clone(),allowed:&[]}).collect();
+    rewrite_audit(src,if unreal {Adapter::Unreal} else {Adapter::Bo3},&rules).map(|(a,b,_)|(a,b))
+}
+pub fn preview(g:&Game,p:&Path,s:&Specs,mode:Mode,goals:Goals)->Result<Plan,String> {
+    if s.cpu.trim().is_empty()||s.gpu.trim().is_empty()||s.ram==0||s.threads==0||s.fps==0 {return Err("Complete hardware settings first.".into());}
+    let p=fs::canonicalize(p).map_err(|e|e.to_string())?;
+    let a=adapter(g,&p).ok_or("No safe write adapter for this file. Research only.")?;
+    let rules=make_rules(a,s,mode,goals);
+    if rules.is_empty() {return Err("No supported settings for these goals and this file.".into());}
+    let src=text_file(&p,2*1024*1024).map_err(|e|e.to_string())?;
+    if src.contains('\0') {return Err("Binary or unsupported encoding.".into());}
+    let (after,changes,audit)=rewrite_audit(&src,a,&rules)?;
+    Ok(Plan{path:p,before:src.into_bytes(),after:after.into_bytes(),changes,audit})
 }
 fn unique(p:&Path, tag:&str) -> PathBuf {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -283,10 +393,12 @@ fn replace(p:&Path, expected:&[u8], bytes:&[u8]) -> Result<(),String> {
     result.map_err(|e|e.to_string())
 }
 pub fn apply(plan:Plan) -> Result<Undo,String> {
+    if plan.before==plan.after||plan.changes.is_empty(){return Err("No changes needed; file untouched.".into());}
     if fs::read(&plan.path).map_err(|e|e.to_string())? != plan.before { return Err("File changed. Preview again.".into()); }
     let backup=unique(&plan.path,"ogbak");
     write_new(&backup,&plan.before).map_err(|e|e.to_string())?;
     replace(&plan.path,&plan.before,&plan.after).map_err(|e|format!("{e}; backup: {}",backup.display()))?;
+    if fs::read(&plan.path).map_err(|e|e.to_string())? != plan.after {return Err(format!("Verification failed; backup: {}",backup.display()));}
     Ok(Undo{plan,backup})
 }
 pub fn restore(u:&Undo) -> Result<(),String> {
@@ -334,5 +446,19 @@ mod tests {
     #[test] fn duplicate_rejected() { assert!(rewrite("[ScalabilityGroups]\nsg.ShadowQuality=2\nsg.ShadowQuality=3",true,&[("sg.ShadowQuality","1".into())]).is_err()); }
     #[test] fn unsupported_value_rejected() { assert!(rewrite("[ScalabilityGroups]\nsg.ShadowQuality=abc",true,&[("sg.ShadowQuality","1".into())]).is_err()); }
     #[test] fn hardware_levels() { let s=Specs{gpu:"RTX 4060".into(),ram:32,threads:12,..Default::default()}; assert_eq!(level(&s,Mode::Performance),1); assert_eq!(level(&s,Mode::Balanced),2); assert_eq!(level(&s,Mode::Quality),3); }
-    #[test] fn backup_roundtrip() { let dir=std::env::temp_dir().join(format!("og-test-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())); fs::create_dir(&dir).unwrap(); let p=dir.join("config.ini"); fs::write(&p,b"old").unwrap(); let plan=Plan{path:p.clone(),before:b"old".to_vec(),after:b"new".to_vec(),changes:vec![]}; let u=apply(plan).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"new"); restore(&u).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"old"); fs::remove_dir_all(dir).unwrap(); }
+    #[test] fn cod23_versioned_audit() {
+        let rules=vec![Rule{key:"VSync",target:"disabled".into(),allowed:&["disabled","100%"]},Rule{key:"MaxFpsInGame",target:"144".into(),allowed:&[]},Rule{key:"VideoMemoryScale",target:"0.750000".into(),allowed:&[]},Rule{key:"CapFps",target:"true".into(),allowed:&["true","false"]}];
+        let src="\u{feff}VSync:0.1 = \"100%\" // comment\r\nMaxFpsInGame:0.0 = \"144\"\r\nVideoMemoryScale:1.0 = \"0.75\"\r\nOther:0.0 = \"abc\"\r\n";
+        let (out,changes,audit)=rewrite_audit(src,Adapter::Cod23,&rules).unwrap();
+        assert_eq!((changes.len(),audit.matched,audit.missing.len(),audit.total),(1,2,1,4));
+        assert!(out.starts_with("\u{feff}VSync:0.1 = \"disabled\" // comment\r\n"));
+        assert!(out.contains("Other:0.0 = \"abc\"\r\n"));
+        let (again,d,a)=rewrite_audit(&out,Adapter::Cod23,&rules).unwrap();assert_eq!(again,out);assert!(d.is_empty());assert_eq!(a.matched,3);
+    }
+    #[test] fn cod23_duplicate_rejected() {let r=vec![Rule{key:"MaxFpsInGame",target:"144".into(),allowed:&[]}];assert!(rewrite_audit("MaxFpsInGame:0.0=\"60\"\nMaxFpsInGame:1.0=\"90\"",Adapter::Cod23,&r).is_err());}
+    #[test] fn cod23_enum_rejected() {let r=vec![Rule{key:"VSync",target:"disabled".into(),allowed:&["disabled","100%"]}];assert!(rewrite_audit("VSync:0.1=\"unknown\"",Adapter::Cod23,&r).is_err());}
+    #[test] fn ue_section_isolation() {let r=vec![Rule{key:"FrameRateLimit",target:"144.0".into(),allowed:&[]}];let (o,d,a)=rewrite_audit("[Other]\nFrameRateLimit=60\n[/Script/Engine.GameUserSettings]\nFrameRateLimit=144.000000\n",Adapter::Unreal,&r).unwrap();assert!(d.is_empty());assert_eq!(a.matched,1);assert!(o.contains("[Other]\nFrameRateLimit=60"));}
+    #[test] fn independent_goals() {let mut g=Goals([false;11]);g.0[7]=true;let r=make_rules(Adapter::Cod23,&Specs::default(),Mode::Balanced,g);assert_eq!(r.len(),1);assert_eq!(r[0].key,"DisplayGamma");assert!(make_rules(Adapter::Unreal,&Specs::default(),Mode::Balanced,g).is_empty());}
+    #[test] fn no_op_rejected() {let p=Plan{path:PathBuf::from("never-write"),before:vec![1],after:vec![1],changes:vec![],audit:Audit::default()};assert!(apply(p).is_err());}
+    #[test] fn backup_roundtrip() { let dir=std::env::temp_dir().join(format!("og-test-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())); fs::create_dir(&dir).unwrap(); let p=dir.join("config.ini"); fs::write(&p,b"old").unwrap(); let plan=Plan{path:p.clone(),before:b"old".to_vec(),after:b"new".to_vec(),changes:vec!["fixture".into()],audit:Audit::default()}; let u=apply(plan).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"new"); restore(&u).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"old"); fs::remove_dir_all(dir).unwrap(); }
 }
