@@ -22,8 +22,49 @@ pub const GOALS: [(&str,&str); 11] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Goals(pub [bool; 11]);
 impl Default for Goals { fn default()->Self { Self([true,true,false,false,false,false,false,false,false,false,false]) } }
+#[derive(Clone,Debug)]
+pub struct Setting { pub key:String, pub section:String, pub line:usize, pub current:String, pub recommended:String, pub original_line:String, pub replacement_line:String, pub changed:bool, pub reason:&'static str }
 #[derive(Clone,Debug,Default)]
-pub struct Audit { pub matched:usize, pub missing:Vec<String>, pub total:usize }
+pub struct Audit { pub matched:usize, pub missing:Vec<String>, pub total:usize, pub rows:Vec<Setting> }
+pub fn explanation(key:&str)->&'static str {
+    match key.to_ascii_lowercase().as_str() {
+        "capfps" => "Enables the gameplay frame cap; does not increase rendering throughput.",
+        "maxfpsingame"|"maxfps"|"frameratelimit" => "Sets the maximum gameplay frame rate. Choose a target your hardware can sustain.",
+        "maxfpsinmenu"|"maxfpsoutoffocus" => "Reduces rendering while in menus or unfocused to save GPU power.",
+        "texturequality"|"sg.texturequality" => "Changes texture detail and memory pressure. Lower quality may reduce sharpness.",
+        "shadowquality"|"sg.shadowquality"|"shadowfiltering"|"spotshadowtexturesize"|"omnishadowtexturesize" => "Changes shadow detail or filtering cost. Lower settings can save GPU time.",
+        "volumetricquality"|"volumetriclightingenabled" => "Changes volumetric fog and lighting cost; lower settings reduce visual detail.",
+        "ssrmode" => "Changes screen-space reflection quality; disabling it reduces reflection detail and GPU work.",
+        "particlequality"|"sg.effectsquality" => "Changes effects complexity; lower settings can improve performance in busy scenes.",
+        "modelquality"|"sg.viewdistancequality"|"sg.foliagequality" => "Changes model, distance or foliage detail. May reduce CPU and GPU work.",
+        "nvidiareflex" => "Adjusts NVIDIA Reflex render-queue latency. It cannot reduce network ping.",
+        "maxframelatency" => "Limits queued frames to reduce potential render delay; throughput may fall.",
+        "resolutionmultiplier"|"resolutionpercent"|"sg.resolutionquality" => "Changes internal rendering resolution; lower values can improve FPS but soften detail.",
+        "videomemoryscale" => "Targets a proportion of VRAM. A smaller budget can reduce memory pressure but cause streaming.",
+        "depthoffield"|"enablevelocitybasedblur"|"motionblur" => "Reduces supported blur effects for clearer motion.",
+        "texturefilter" => "Improves angled texture clarity; can increase GPU sampling cost.",
+        "displaygamma" => "Selects an SDR transfer/output mode. Use only if appropriate for your display; not HDR calibration.",
+        "vsync"|"busevsync" => "Changes display synchronization. Disabling it can reduce delay but may cause tearing.",
+        "dlssframegeneration"|"fsrframeinterpolation" => "Disables supported generated frames; reduces added interpolation latency, not necessarily total latency.",
+        "sg.postprocessquality" => "Changes post-processing quality and GPU cost.",
+        "sg.antialiasingquality" => "Changes edge smoothing; quality and cost depend on the game.",
+        _ => "Supported profile setting; benchmark the result before keeping it.",
+    }
+}
+impl Plan {
+    pub fn manual_report(&self)->String {
+        use std::fmt::Write as _;
+        let mut out=String::new();
+        let _=writeln!(out,"Optimized Games — manual optimization\nFile: {}\nClose the game. Make a separate backup. Recheck that current values still match before editing. Replace only the specified lines; preserve encoding and other settings. Do not add missing keys. Save, reopen the game and benchmark.\n",self.path.display());
+        for r in &self.audit.rows {
+            if !r.changed {continue;}
+            let _=writeln!(out,"Line {} {} — {}\nWhy: {}\nFind: {}\nReplace with: {}\n",r.line,r.section,r.key,r.reason,r.original_line,r.replacement_line);
+        }
+        if self.changes.is_empty(){out.push_str("No changes recommended for the settings found.\n");}
+        if !self.audit.missing.is_empty(){let _=writeln!(out,"Unavailable (do not add): {}",self.audit.missing.join(", "));}
+        out
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Adapter { Bo3, Unreal, Cod23 }
 #[derive(Clone,Debug)]
@@ -35,7 +76,7 @@ fn rule(r:&mut Vec<Rule>,key:&'static str,target:impl ToString,allowed:&'static 
 #[derive(Clone, Debug)]
 pub struct Plan { pub path: PathBuf, pub before: Vec<u8>, pub after: Vec<u8>, pub changes: Vec<String>, pub audit: Audit }
 #[derive(Clone, Debug)]
-pub struct Undo { pub plan: Plan, pub backup: PathBuf }
+pub struct Undo { pub path: PathBuf, pub backup: PathBuf, before_hash:[u8;32], after_hash:[u8;32] }
 
 pub fn command(name: &str) -> Command {
     let mut c = Command::new(name);
@@ -322,8 +363,8 @@ fn values_equal(old:&str,r:&Rule)->Result<bool,String> {
     Ok(a==b)
 }
 fn rewrite_audit(src:&str,a:Adapter,rules:&[Rule])->Result<(String,Vec<String>,Audit),String> {
-    let mut section=String::new(); let mut output=String::with_capacity(src.len()); let mut changes=Vec::new(); let mut seen=HashSet::new();let mut matched=0;
-    for line in src.split_inclusive('\n') {
+    let mut section=String::new(); let mut output=String::with_capacity(src.len()); let mut changes=Vec::new(); let mut seen=HashSet::new();let mut matched=0;let mut rows=Vec::with_capacity(rules.len());
+    for (index,line) in src.split_inclusive('\n').enumerate() {
         let body=line.trim_end_matches(['\r','\n']);let end=&line[body.len()..];let trimmed=body.trim().trim_start_matches('\u{feff}');
         if trimmed.starts_with('[')&&trimmed.ends_with(']') {section=trimmed.to_ascii_lowercase();}
         if !trimmed.starts_with([';','#','/']) {
@@ -341,11 +382,14 @@ fn rewrite_audit(src:&str,a:Adapter,rules:&[Rule])->Result<(String,Vec<String>,A
                         let old=&raw[..len];let suffix=&raw[len..];
                         if !suffix.trim().is_empty()&&!suffix.trim_start().starts_with(';')&&!suffix.trim_start().starts_with("//") {return Err(format!("Unexpected syntax: {k}"));}
                         let val=if a==Adapter::Unreal {old} else {&old[1..old.len()-1]};
-                        if values_equal(val,r)? {matched+=1;output.push_str(line);}
+                        let changed=!values_equal(val,r)?;
+                        let new=if a==Adapter::Unreal {r.target.clone()} else {format!("\"{}\"",r.target)};
+                        let replacement=if changed {format!("{left}={leading}{new}{suffix}")} else {body.to_owned()};
+                        rows.push(Setting{key:k.to_owned(),section:section.clone(),line:index+1,current:val.to_owned(),recommended:r.target.clone(),original_line:body.trim_start_matches('\u{feff}').to_owned(),replacement_line:replacement.trim_start_matches('\u{feff}').to_owned(),changed,reason:explanation(r.key)});
+                        if !changed {matched+=1;output.push_str(line);}
                         else {
-                            let new=if a==Adapter::Unreal {r.target.clone()} else {format!("\"{}\"",r.target)};
                             changes.push(format!("{k}: {old} -> {new}"));
-                            output.push_str(&format!("{left}={leading}{new}{suffix}{end}"));
+                            output.push_str(&replacement);output.push_str(end);
                         }
                         continue;
                     }
@@ -355,7 +399,7 @@ fn rewrite_audit(src:&str,a:Adapter,rules:&[Rule])->Result<(String,Vec<String>,A
         output.push_str(line);
     }
     let missing=rules.iter().filter(|r|!seen.contains(r.key)).map(|r|r.key.into()).collect();
-    Ok((output,changes,Audit{matched,missing,total:rules.len()}))
+    Ok((output,changes,Audit{matched,missing,total:rules.len(),rows}))
 }
 #[cfg(test)]
 fn rewrite(src:&str,unreal:bool,rules:&[(&'static str,String)])->Result<(String,Vec<String>),String> {
@@ -373,6 +417,34 @@ pub fn preview(g:&Game,p:&Path,s:&Specs,mode:Mode,goals:Goals)->Result<Plan,Stri
     let (after,changes,audit)=rewrite_audit(&src,a,&rules)?;
     Ok(Plan{path:p,before:src.into_bytes(),after:after.into_bytes(),changes,audit})
 }
+fn digest(bytes:&[u8])->[u8;32] {
+    use sha2::{Digest,Sha256};
+    Sha256::digest(bytes).into()
+}
+fn read_bounded(p:&Path)->Result<Vec<u8>,String> {
+    let f=fs::File::open(p).map_err(|e|e.to_string())?;
+    let mut bytes=Vec::new();
+    f.take(2*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.len()>2*1024*1024 {return Err("Configuration exceeds size limit.".into());}
+    Ok(bytes)
+}
+pub fn memory_snapshot()->Option<(usize,usize)> {
+    #[cfg(windows)] {
+        use std::{ffi::c_void,mem::size_of};
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters { cb:u32, faults:u32, peak_ws:usize, ws:usize, peak_paged:usize, paged:usize, peak_nonpaged:usize, nonpaged:usize, pagefile:usize, peak_pagefile:usize, private_usage:usize }
+        #[link(name="kernel32")]
+        extern "system" {
+            fn GetCurrentProcess()->*mut c_void;
+            fn K32GetProcessMemoryInfo(process:*mut c_void,counters:*mut Counters,cb:u32)->i32;
+        }
+        let mut c=Counters{cb:size_of::<Counters>() as u32,..Default::default()};
+        let ok=unsafe{K32GetProcessMemoryInfo(GetCurrentProcess(),&mut c,c.cb)};
+        if ok!=0 {return Some((c.ws,c.private_usage));}
+    }
+    None
+}
 fn unique(p:&Path, tag:&str) -> PathBuf {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut n = p.as_os_str().to_owned(); n.push(format!(".{tag}.{}.{t}",std::process::id())); PathBuf::from(n)
@@ -386,7 +458,7 @@ fn replace(p:&Path, expected:&[u8], bytes:&[u8]) -> Result<(),String> {
     let result=(|| -> io::Result<()> {
         write_new(&tmp,bytes)?;
         fs::set_permissions(&tmp,fs::metadata(p)?.permissions())?;
-        if fs::read(p)? != expected { return Err(io::Error::other("File changed since preview")); }
+        if read_bounded(p).map_err(io::Error::other)? != expected { return Err(io::Error::other("File changed since preview")); }
         fs::rename(&tmp,p)
     })();
     if result.is_err() { let _=fs::remove_file(&tmp); }
@@ -394,16 +466,21 @@ fn replace(p:&Path, expected:&[u8], bytes:&[u8]) -> Result<(),String> {
 }
 pub fn apply(plan:Plan) -> Result<Undo,String> {
     if plan.before==plan.after||plan.changes.is_empty(){return Err("No changes needed; file untouched.".into());}
-    if fs::read(&plan.path).map_err(|e|e.to_string())? != plan.before { return Err("File changed. Preview again.".into()); }
+    if read_bounded(&plan.path)? != plan.before { return Err("File changed. Preview again.".into()); }
     let backup=unique(&plan.path,"ogbak");
     write_new(&backup,&plan.before).map_err(|e|e.to_string())?;
     replace(&plan.path,&plan.before,&plan.after).map_err(|e|format!("{e}; backup: {}",backup.display()))?;
-    if fs::read(&plan.path).map_err(|e|e.to_string())? != plan.after {return Err(format!("Verification failed; backup: {}",backup.display()));}
-    Ok(Undo{plan,backup})
+    if read_bounded(&plan.path)? != plan.after {return Err(format!("Verification failed; backup: {}",backup.display()));}
+    Ok(Undo{path:plan.path,backup,before_hash:digest(&plan.before),after_hash:digest(&plan.after)})
 }
 pub fn restore(u:&Undo) -> Result<(),String> {
-    if fs::read(&u.backup).map_err(|e|e.to_string())? != u.plan.before { return Err("Backup changed.".into()); }
-    replace(&u.plan.path,&u.plan.after,&u.plan.before)
+    let original=read_bounded(&u.backup)?;
+    if digest(&original)!=u.before_hash {return Err("Backup changed; restore refused.".into());}
+    let current=read_bounded(&u.path)?;
+    if digest(&current)!=u.after_hash {return Err("Current config changed; restore refused to avoid overwriting newer edits.".into());}
+    replace(&u.path,&current,&original)?;
+    if digest(&read_bounded(&u.path)?)!=u.before_hash {return Err("Restore verification failed; backup retained.".into());}
+    Ok(())
 }
 pub fn lookup(name:&str) -> Result<String,String> {
     let agent=ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(10)).user_agent("Optimized-Games/1.0 (user-initiated config research)").build();
@@ -460,5 +537,23 @@ mod tests {
     #[test] fn ue_section_isolation() {let r=vec![Rule{key:"FrameRateLimit",target:"144.0".into(),allowed:&[]}];let (o,d,a)=rewrite_audit("[Other]\nFrameRateLimit=60\n[/Script/Engine.GameUserSettings]\nFrameRateLimit=144.000000\n",Adapter::Unreal,&r).unwrap();assert!(d.is_empty());assert_eq!(a.matched,1);assert!(o.contains("[Other]\nFrameRateLimit=60"));}
     #[test] fn independent_goals() {let mut g=Goals([false;11]);g.0[7]=true;let r=make_rules(Adapter::Cod23,&Specs::default(),Mode::Balanced,g);assert_eq!(r.len(),1);assert_eq!(r[0].key,"DisplayGamma");assert!(make_rules(Adapter::Unreal,&Specs::default(),Mode::Balanced,g).is_empty());}
     #[test] fn no_op_rejected() {let p=Plan{path:PathBuf::from("never-write"),before:vec![1],after:vec![1],changes:vec![],audit:Audit::default()};assert!(apply(p).is_err());}
+    #[test] fn manual_rows_and_report() {
+        let src="\u{feff}MaxFPS = \"60\" // limit\r\nOther=\"7\"\r\n";
+        let rules=[Rule{key:"MaxFPS",target:"144".into(),allowed:&[]}];
+        let (out,changes,audit)=rewrite_audit(src,Adapter::Bo3,&rules).unwrap();
+        assert_eq!(audit.rows[0].line,1);
+        assert_eq!(audit.rows[0].original_line,"MaxFPS = \"60\" // limit");
+        assert_eq!(audit.rows[0].replacement_line,"MaxFPS = \"144\" // limit");
+        let p=Plan{path:PathBuf::from("config.ini"),before:src.as_bytes().to_vec(),after:out.into_bytes(),changes,audit};
+        let report=p.manual_report();assert!(report.contains("Find: MaxFPS = \"60\" // limit"));assert!(report.contains("Replace with: MaxFPS = \"144\" // limit"));assert!(!report.contains("Other="));
+    }
+    #[test] fn restore_refuses_changed_config_and_backup() {
+        let dir=std::env::temp_dir().join(format!("og-guard-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&dir).unwrap();
+        let p=dir.join("config.ini");fs::write(&p,b"old").unwrap();
+        let u=apply(Plan{path:p.clone(),before:b"old".to_vec(),after:b"new".to_vec(),changes:vec!["test".into()],audit:Audit::default()}).unwrap();
+        fs::write(&p,b"external").unwrap();assert!(restore(&u).is_err());assert_eq!(fs::read(&p).unwrap(),b"external");
+        fs::write(&p,b"new").unwrap();fs::write(&u.backup,b"tampered").unwrap();assert!(restore(&u).is_err());assert_eq!(fs::read(&p).unwrap(),b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test] fn backup_roundtrip() { let dir=std::env::temp_dir().join(format!("og-test-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())); fs::create_dir(&dir).unwrap(); let p=dir.join("config.ini"); fs::write(&p,b"old").unwrap(); let plan=Plan{path:p.clone(),before:b"old".to_vec(),after:b"new".to_vec(),changes:vec!["fixture".into()],audit:Audit::default()}; let u=apply(plan).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"new"); restore(&u).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"old"); fs::remove_dir_all(dir).unwrap(); }
 }

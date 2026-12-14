@@ -1,10 +1,10 @@
-# Optimized Games — V1.1.0
+# Optimized Games — V1.2.0
 
 Experimental Windows x64 native Rust desktop application. No administrator privileges required for normal use. No browser runtime, game injection, registry edits, game executable patches, or downloaded configuration scripts.
 
 ## Test build
 
-Open [GitHub Actions](https://github.com/RobloxDev2027/Optimized-Games/actions), select a successful **Windows V1.1** run and download the Windows x64 artifact. Extract the ZIP and run Optimized-Games-v1.1.exe. The executable is unsigned. If no successful build exists, use the source build below.
+Open [GitHub Actions](https://github.com/RobloxDev2027/Optimized-Games/actions), select a successful **Windows V1.2** run and download the Windows x64 artifact. Extract the ZIP and run Optimized-Games-v1.2.exe. The executable is unsigned. If no successful build exists, use the source build below.
 
 Requires Windows 10/11, a working OpenGL driver, Steam, and the Visual C++ runtime if not already installed.
 
@@ -51,3 +51,10 @@ V1 does not benchmark games, guarantee FPS, enumerate every possible config loca
 - Configuration health reports matching, differing, and unavailable keys; missing keys are not inserted. No write or backup for an already-matching file. Unrecognized values and duplicate target keys stop the preview. Exact original bytes and comments are preserved outside selected values.
 - Cached game-name filtering and virtualized visible rows reduce UI work for large libraries. Applying transfers the preview buffer instead of cloning it. First UI update timing is displayed; actual startup and working-set improvements still need Windows measurements.
 - Sources: https://jordantbh.tv/cod/mw3/settings/pc/configuration/ and https://es.scribd.com/document/793380630/options-4-cod23 (community config example; actual versions vary).
+
+
+## V1.2 — review workspace and diagnostics
+- Separate Setup, Review & manual, and Research screens; longer explanations; target FPS on the setup screen.
+- Review shows exact file, line number, original value, suggested value, reason and replacement line. Copy one line, the complete manual guide, or the file path; open the parent folder. Matching settings can be shown as well. Unsupported keys are never added. Manual instructions are a snapshot: recheck before editing, close the game, preserve encoding, and create your own backup.
+- Disk-backed undo retains paths and SHA-256 digests, not the full configuration in memory. Both current and backup file digests are checked before restoring; newer edits are not overwritten. Reads are bounded to 2 MiB.
+- Steam scanning begins after the first UI update; scan and file buffers are released when changing context. On-demand Windows memory counters show working set and private committed bytes in MiB. No forced trimming or polling. Driver and UI allocations remain; actual startup and RAM savings require a same-system comparison.
