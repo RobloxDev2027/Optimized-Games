@@ -6,14 +6,14 @@ enum ResultEvent {
     Games(Vec<Game>,usize,u128), Files(Game,Vec<PathBuf>,u128),
     Hardware(Result<Specs,String>), Reviewed(Result<Review,String>),
     Applied(Result<History,String>), Restored(Result<(),String>),
-    Text(String), Benchmark(bool,Result<Bench,String>), Saved(Result<(),String>), Failed(String),
+    Text(String), Research(String,String), Benchmark(bool,Result<Bench,String>), Saved(Result<(),String>), Failed(String),
 }
 struct State {
     tx:Sender<ResultEvent>,rx:Receiver<ResultEvent>,busy:bool,
     games:Vec<Game>,shown:Vec<usize>,files:Vec<PathBuf>,game:Option<Game>,
     cache:HashMap<PathBuf,(Instant,Vec<PathBuf>)>,research:HashMap<String,String>,
     prefs:Preferences,review:Option<Review>,before:Option<Bench>,after:Option<Bench>,
-    history:Option<History>,start_ms:u128,
+    history:Option<History>,start_ms:u128,restore_armed:bool,
 }
 #[derive(Default)]
 struct Ui {
@@ -104,7 +104,7 @@ impl Ui {
         Ok(Preferences{specs,profile:idx,mode:engine::profile(idx).0,goals:Goals(goals),steam:self.steam.text()})
     }
     fn hardware(&self,s:&Specs){self.cpu.set_text(&s.cpu);self.gpu.set_text(&s.gpu);self.ram.set_text(&s.ram.to_string());self.threads.set_text(&s.threads.to_string());self.vram.set_text(&s.vram.to_string());}
-    fn invalidate(&self,s:&mut State){s.review=None;self.clear_confirm();self.apply.set_enabled(false);}
+    fn invalidate(&self,s:&mut State){s.review=None;s.restore_armed=false;self.clear_confirm();self.apply.set_enabled(false);}
     fn action_state(&self,s:&State){self.apply.set_enabled(!s.busy&&s.review.as_ref().is_some_and(|r|r.changed>0));self.restore.set_enabled(!s.busy&&s.history.is_some());}
     fn task<F:FnOnce()->ResultEvent+Send+'static>(&self,s:&mut State,label:&str,f:F){
         s.busy=true;self.set_busy(true);self.status(label);
@@ -118,13 +118,14 @@ impl Ui {
         let q=self.search.text().to_lowercase();
         s.shown=s.games.iter().enumerate().filter_map(|(i,g)|g.name.to_lowercase().contains(&q).then_some(i)).collect();
         self.games.set_collection(s.shown.iter().map(|i|s.games[*i].name.clone()).collect());
+        if let Some(g)=&s.game{self.games.set_selection(s.shown.iter().position(|i|s.games[*i].dir==g.dir));}
     }
     fn scan(&self,s:&mut State){
         self.invalidate(s);s.game=None;s.files.clear();s.cache.clear();self.files.clear();self.games.clear();s.shown.clear();s.games.clear();
         let path=self.steam.text();self.task(s,"Reading Steam manifests...",move||{let t=Instant::now();let (g,n)=core::scan(&path);ResultEvent::Games(g,n,t.elapsed().as_millis())});
     }
     fn show_files(&self,s:&mut State,g:Game,files:Vec<PathBuf>){
-        s.files=files;s.game=Some(g.clone());
+        s.files=files;s.game=Some(g.clone());self.game_label.set_text(&format!("02   {}",g.name));
         self.files.set_collection(s.files.iter().map(|p|format!("[{}] {}",if core::supported(&g,p){"EDIT"}else{"VIEW"},p.file_name().unwrap_or_default().to_string_lossy())).collect());
         // Require explicit per-file selection if multiple candidates are present.
         if s.files.len()==1{self.files.multi_add_selection(0);}
@@ -138,6 +139,11 @@ impl Ui {
         }
         self.task(s,"Searching bounded game configuration roots...",move||{let t=Instant::now();let f=core::discover(&g,&extra);ResultEvent::Files(g,f,t.elapsed().as_millis())});
     }
+    fn research_game(&self,s:&mut State,g:Game){
+        self.invalidate(s);
+        if let Some(t)=s.research.get(&g.id){self.text(t);self.status("Research cached for this session; verify sources.");}
+        else{self.task(s,"Searching PCGamingWiki (game title only)...",move||{let t=engine::research(&g);ResultEvent::Research(g.id,t)});}
+    }
     fn finish(&self,s:&mut State){
         while let Ok(e)=s.rx.try_recv(){
             s.busy=false;self.set_busy(false);
@@ -146,14 +152,15 @@ impl Ui {
                 ResultEvent::Files(g,f,ms)=>{
                     if self.extra.text().trim().is_empty(){if s.cache.len()>=12{s.cache.clear();}s.cache.insert(g.dir.clone(),(Instant::now(),f.clone()));}
                     self.status(&format!("{} candidates in {} ms. Select up to eight files.",f.len(),ms));self.show_files(s,g,f);
-                    if s.files.is_empty(){self.status("No config found. Use Config research or enter an exact local path.");}
+                    if s.files.is_empty(){let game=s.game.clone();if let Some(g)=game{self.research_game(s,g);}}
                 }
                 ResultEvent::Hardware(Ok(mut h))=>{h.fps=self.fps.text().parse().unwrap_or(144);self.hardware(&h);s.prefs.specs=h;self.invalidate(s);self.status("Hardware detected; verify GPU and VRAM. Save preferences to retain.");}
                 ResultEvent::Hardware(Err(e))|ResultEvent::Reviewed(Err(e))|ResultEvent::Applied(Err(e))|ResultEvent::Restored(Err(e))|ResultEvent::Saved(Err(e))|ResultEvent::Failed(e)=>{self.text(&e);self.status("Operation stopped. See results.");s.history=engine::last_history();}
                 ResultEvent::Reviewed(Ok(r))=>{self.text(&r.report);self.status(&format!("{} proposed changes across {} writable files. Review first.",r.changed,r.plans.len()));s.review=Some(r);self.clear_confirm();}
-                ResultEvent::Applied(Ok(h))=>{self.status(&format!("Applied and verified {} files. Backups retained.",h.entries.len()));self.text(&engine::history_report());s.history=Some(h);self.clear_confirm();}
+                ResultEvent::Applied(Ok(h))=>{self.status(&format!("Applied and verified {} files. Backups retained.",h.entries.len()));self.text(&engine::history_report());s.history=Some(h);s.restore_armed=true;self.clear_confirm();}
                 ResultEvent::Restored(Ok(()))=>{s.history=None;self.clear_confirm();self.status("Verified original configuration restored.");self.text(&engine::history_report());}
                 ResultEvent::Text(t)=>{self.text(&t);self.status("Report ready. No settings changed.");}
+                ResultEvent::Research(id,t)=>{self.text(&t);if s.research.len()>=12{s.research.clear();}s.research.insert(id,t);self.status("Research results ready; verify paths before use.");}
                 ResultEvent::Benchmark(is_after,Ok(b))=>{self.text(&engine::bench_report(&b));if is_after{s.after=Some(b);}else{s.before=Some(b);}self.status("Benchmark imported. Compare after both captures are loaded.");}
                 ResultEvent::Benchmark(_,Err(e))=>{self.text(&e);self.status("Benchmark import failed.");}
                 ResultEvent::Saved(Ok(()))=>self.status("Preferences saved locally."),
@@ -166,7 +173,7 @@ pub fn run()->Result<(),String>{
     let start=Instant::now();nwg::init().map_err(|e|e.to_string())?;nwg::Font::set_global_family("Segoe UI").map_err(|e|e.to_string())?;
     let prefs=engine::load_prefs();
     let ui=Rc::new(Ui::build(&prefs).map_err(|e|e.to_string())?);
-    let (tx,rx)=mpsc::channel();let state=Rc::new(RefCell::new(State{tx,rx,busy:false,games:vec![],shown:vec![],files:vec![],game:None,cache:HashMap::new(),research:HashMap::new(),prefs,review:None,before:None,after:None,history:engine::last_history(),start_ms:start.elapsed().as_millis()}));
+    let (tx,rx)=mpsc::channel();let state=Rc::new(RefCell::new(State{tx,rx,busy:false,games:vec![],shown:vec![],files:vec![],game:None,cache:HashMap::new(),research:HashMap::new(),prefs,review:None,before:None,after:None,history:engine::last_history(),start_ms:start.elapsed().as_millis(),restore_armed:false}));
     let u=ui.clone();let st=state.clone();
     let handler=nwg::full_bind_event_handler(&ui.window.handle,move|evt,data,handle|{
         use nwg::Event as E;
@@ -194,7 +201,7 @@ pub fn run()->Result<(),String>{
                 match u.capture(&s.prefs){Ok(p)=>{s.prefs=p.clone();u.task(&mut s,"Saving preferences...",move||ResultEvent::Saved(engine::save_prefs(&p)));},Err(e)=>u.status(&e)}
             }
             else if handle==u.help.handle{
-                u.text(&core::GOALS.iter().map(|(n,d)|format!("{n}\n{d}")).collect::<Vec<_>>().join("\n\n"));
+                u.invalidate(&mut s);u.text(&core::GOALS.iter().map(|(n,d)|format!("{n}\n{d}")).collect::<Vec<_>>().join("\n\n"));
                 u.status("Goal descriptions. A profile may not be supported by every adapter.");
             }
             else if handle==u.review.handle{
@@ -214,27 +221,24 @@ pub fn run()->Result<(),String>{
                 // Require the exact backup target to be displayed and separately confirmed.
                 if let Some(h)=s.history.clone(){
                     let shown=engine::history_report();
-                    if !u.report.text().contains(&format!("Last restorable batch: {}",h.game.name)){u.text(&shown);u.clear_confirm();u.status("Review the backup target, confirm its game is closed, then click Restore again.");return;}
+                    if !s.restore_armed{u.invalidate(&mut s);u.text(&shown);s.restore_armed=true;u.status("Review the backup target, confirm its game is closed, then click Restore again.");return;}
                     if !u.confirmed(){u.status("Confirm the backup's game is closed.");return;}
                     u.invalidate(&mut s);u.task(&mut s,"Verifying and restoring the last batch...",move||ResultEvent::Restored(engine::restore_history(&h)));
                 }
             }
             else if handle==u.copy.handle{let _=nwg::Clipboard::set_data_text(&u.window,&u.report.text());u.status("Report copied to clipboard.");}
-            else if handle==u.history.handle{u.text(&engine::history_report());u.clear_confirm();u.status("Local history and last restorable batch.");}
+            else if handle==u.history.handle{u.invalidate(&mut s);u.text(&engine::history_report());s.restore_armed=true;u.status("Local history and last restorable batch.");}
             else if handle==u.research.handle{
-                if let Some(g)=s.game.clone(){
-                    if let Some(t)=s.research.get(&g.id){u.text(t);u.status("Research cached for this session.");}
-                    else{u.task(&mut s,"Searching PCGamingWiki (game title only)...",move||ResultEvent::Text(engine::research(&g)));}
-                }else{u.status("Select a game first.");}
+                if let Some(g)=s.game.clone(){u.research_game(&mut s,g);}else{u.status("Select a game first.");}
             }
-            else if handle==u.diagnostics.handle{u.task(&mut s,"Reading Windows hardware counters...",||ResultEvent::Text(engine::diagnostics().unwrap_or_else(|e|e)));}
+            else if handle==u.diagnostics.handle{u.invalidate(&mut s);u.task(&mut s,"Reading Windows hardware counters...",||ResultEvent::Text(engine::diagnostics().unwrap_or_else(|e|e)));}
             else if handle==u.before.handle||handle==u.after.handle{
-                let after=handle==u.after.handle;let p=PathBuf::from(u.bench_path.text().trim().trim_matches('"'));let exe=u.bench_exe.text();
+                u.invalidate(&mut s);let after=handle==u.after.handle;let p=PathBuf::from(u.bench_path.text().trim().trim_matches('"'));let exe=u.bench_exe.text();
                 if after{s.after=None;}else{s.before=None;}
                 u.task(&mut s,"Importing bounded PresentMon CSV...",move||ResultEvent::Benchmark(after,engine::benchmark(&p,&exe)));
             }
             else if handle==u.compare.handle{
-                if let (Some(a),Some(b))=(&s.before,&s.after){u.text(&engine::compare(a,b));u.status("Measured comparison; validate with repeatable captures.");}
+                u.invalidate(&mut s);if let (Some(a),Some(b))=(&s.before,&s.after){u.text(&engine::compare(a,b));u.status("Measured comparison; validate with repeatable captures.");}
                 else{u.status("Import BEFORE and AFTER CSV captures first.");}
             }
         }

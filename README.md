@@ -26,3 +26,6 @@ Capture BEFORE and AFTER with Intel PresentMon separately (same game/scene/resol
 
 ## Performance and limitations
 The native UI replaces the previous egui/OpenGL stack; no periodic renderer or telemetry polling. Worker operations notify the event loop only on completion. Buffer caps, session caches and checksum-only undo limit retained allocations. Measure startup and working set on real Windows hardware. No automatic updater or remote rule download, integrated live overlay, exhaustive adapter coverage, or guaranteed FPS/RAM improvements. V2.0 is a test release, not a claim of feature-complete production readiness.
+
+### V2 hardening pass
+All batch backups are now prepared and verified before any config write. A persistent recovery journal and archive are written before the first replacement. Restore accepts unchanged original files during partial-transaction recovery, but rejects external edits. This is still not an OS-level crash-atomic transaction. Research automatically starts on an empty discovery result and is session cached; switching away from review clears approval. WDDM GPU engine/adapter memory snapshots are best-effort, not whole-GPU utilization. Added parser stress round trips and mixed-capture rejection tests.

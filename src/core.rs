@@ -482,31 +482,42 @@ pub(crate) fn replace(p:&Path, expected:&[u8], bytes:&[u8]) -> Result<(),String>
     if result.is_err() { let _=fs::remove_file(&tmp); }
     result.map_err(|e|e.to_string())
 }
-pub fn apply(plan:Plan) -> Result<Undo,String> {
+pub fn prepare_undo(plan:&Plan)->Result<Undo,String>{
     if plan.before==plan.after||plan.changes.is_empty(){return Err("No changes needed; file untouched.".into());}
-    if read_bounded(&plan.path)? != plan.before { return Err("File changed. Preview again.".into()); }
+    if read_bounded(&plan.path)?!=plan.before{return Err("File changed. Review again.".into());}
     let backup=unique(&plan.path,"ogbak");
     write_new(&backup,&plan.before).map_err(|e|e.to_string())?;
-    replace(&plan.path,&plan.before,&plan.after).map_err(|e|format!("{e}; backup: {}",backup.display()))?;
-    if read_bounded(&plan.path)? != plan.after {return Err(format!("Verification failed; backup: {}",backup.display()));}
-    Ok(Undo{path:plan.path,backup,before_hash:digest(&plan.before),after_hash:digest(&plan.after)})
+    let u=Undo{path:plan.path.clone(),backup,before_hash:digest(&plan.before),after_hash:digest(&plan.after)};
+    if digest(&read_bounded(&u.backup)?)!=u.before_hash{return Err("Backup verification failed.".into());}
+    Ok(u)
 }
-pub fn check_restore(u:&Undo)->Result<(),String>{
-    if digest(&read_bounded(&u.backup)?)!=u.before_hash{return Err("Backup changed; restore refused.".into());}
-    if digest(&read_bounded(&u.path)?)!=u.after_hash{return Err("Current config changed; restore refused.".into());}
+pub fn apply_prepared(plan:Plan,u:&Undo)->Result<(),String>{
+    if plan.path!=u.path||digest(&plan.before)!=u.before_hash||digest(&plan.after)!=u.after_hash{return Err("Prepared journal does not match review.".into());}
+    if digest(&read_bounded(&u.backup)?)!=u.before_hash{return Err("Prepared backup changed.".into());}
+    replace(&u.path,&plan.before,&plan.after).map_err(|e|format!("{e}; backup: {}",u.backup.display()))?;
+    if digest(&read_bounded(&u.path)?)!=u.after_hash{return Err(format!("Write verification failed; backup: {}",u.backup.display()));}
     Ok(())
 }
-pub fn restore(u:&Undo) -> Result<(),String> {
+#[cfg(test)]
+pub fn apply(plan:Plan)->Result<Undo,String>{let u=prepare_undo(&plan)?;apply_prepared(plan,&u)?;Ok(u)}
+pub fn check_restore(u:&Undo)->Result<(),String>{
+    if digest(&read_bounded(&u.backup)?)!=u.before_hash{return Err("Backup changed; restore refused.".into());}
+    let h=digest(&read_bounded(&u.path)?);
+    if h!=u.before_hash&&h!=u.after_hash{return Err("Current config changed; restore refused.".into());}
+    Ok(())
+}
+pub fn restore(u:&Undo)->Result<(),String>{
     let original=read_bounded(&u.backup)?;
-    if digest(&original)!=u.before_hash {return Err("Backup changed; restore refused.".into());}
-    let current=read_bounded(&u.path)?;
-    if digest(&current)!=u.after_hash {return Err("Current config changed; restore refused to avoid overwriting newer edits.".into());}
+    if digest(&original)!=u.before_hash{return Err("Backup changed; restore refused.".into());}
+    let current=read_bounded(&u.path)?;let h=digest(&current);
+    if h==u.before_hash{return Ok(());}
+    if h!=u.after_hash{return Err("Current config changed; restore refused to avoid overwriting newer edits.".into());}
     replace(&u.path,&current,&original)?;
-    if digest(&read_bounded(&u.path)?)!=u.before_hash {return Err("Restore verification failed; backup retained.".into());}
+    if digest(&read_bounded(&u.path)?)!=u.before_hash{return Err("Restore verification failed; backup retained.".into());}
     Ok(())
 }
 pub fn lookup(name:&str) -> Result<String,String> {
-    let agent=ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(10)).user_agent("Optimized-Games/1.0 (user-initiated config research)").build();
+    let agent=ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(10)).user_agent("Optimized-Games/2.0 (config research)").build();
     let url="https://www.pcgamingwiki.com/w/api.php";
     let search=agent.get(url).query("action","query").query("list","search").query("srsearch",name).query("srlimit","5").query("format","json").call().map_err(|e|e.to_string())?;
     let j:serde_json::Value=serde_json::from_reader(search.into_reader().take(512*1024)).map_err(|e|e.to_string())?;
@@ -583,6 +594,23 @@ mod tests {
         assert!(valid_override(&r,"0.80"));assert!(!valid_override(&r,"1.5"));assert!(!valid_override(&r,"NaN"));
         let r=Rule{key:"VSync",target:"disabled".into(),allowed:&["disabled","100%"]};
         assert!(valid_override(&r,"100%"));assert!(!valid_override(&r,"true"));assert!(!valid_override(&r,"disabled\nbad"));
+    }
+    #[test] fn prepared_backup_can_recover_unwritten_and_written_file(){
+        let d=std::env::temp_dir().join(format!("og-prepare-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&d).unwrap();
+        let p=d.join("config.ini");fs::write(&p,b"old").unwrap();
+        let plan=Plan{path:p.clone(),before:b"old".to_vec(),after:b"new".to_vec(),changes:vec!["test".into()],audit:Audit::default()};
+        let u=prepare_undo(&plan).unwrap();assert_eq!(fs::read(&p).unwrap(),b"old");check_restore(&u).unwrap();restore(&u).unwrap();
+        apply_prepared(plan,&u).unwrap();assert_eq!(fs::read(&p).unwrap(),b"new");restore(&u).unwrap();assert_eq!(fs::read(&p).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test] fn parser_stress_roundtrip(){
+        let r=vec![Rule{key:"MaxFpsInGame",target:"144".into(),allowed:&[]}];
+        for i in 0..10_000u32{
+            let value=30+i%211;
+            let s=format!("// fixture {i}\r\nMaxFpsInGame:0.0 = \"{value}\" // comment\r\nUnrelated:0.0 = \"{i}\"\r\n");
+            let (out,_,audit)=rewrite_audit(&s,Adapter::Cod23,&r).unwrap();assert_eq!(audit.rows.len(),1);assert!(out.contains(&format!("Unrelated:0.0 = \"{i}\"\r\n")));
+            let (again,changes,_)=rewrite_audit(&out,Adapter::Cod23,&r).unwrap();assert_eq!(again,out);assert!(changes.is_empty());
+        }
     }
     #[test] fn backup_roundtrip() { let dir=std::env::temp_dir().join(format!("og-test-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())); fs::create_dir(&dir).unwrap(); let p=dir.join("config.ini"); fs::write(&p,b"old").unwrap(); let plan=Plan{path:p.clone(),before:b"old".to_vec(),after:b"new".to_vec(),changes:vec!["fixture".into()],audit:Audit::default()}; let u=apply(plan).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"new"); restore(&u).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"old"); fs::remove_dir_all(dir).unwrap(); }
 }

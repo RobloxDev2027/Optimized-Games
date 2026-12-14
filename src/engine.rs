@@ -109,29 +109,25 @@ pub fn game_closed(g:&Game)->Result<(),String>{
 pub fn apply_review(r:Review)->Result<History,String>{
     if r.plans.is_empty(){return Err("No changes to apply.".into());}
     game_closed(&r.game)?;
-    // Preflight every file before writing any.
-    for p in &r.plans {if core::read_bounded(&p.path)?!=p.before{return Err(format!("{} changed since review; nothing applied.",p.path.display()));}}
+    for p in &r.plans{if core::read_bounded(&p.path)?!=p.before{return Err(format!("{} changed since review; nothing applied.",p.path.display()));}}
     let jp=journal_path()?;
-    let mut h=History{game:r.game,entries:Vec::new(),time:seconds()};
     let prior=last_history();
-    for p in r.plans {
-        match core::apply(p) {
-            Ok(u)=>{
-                h.entries.push(u);
-                if let Err(e)=json_write(&jp,&h){
-                    let errors=rollback(&h.entries);
-                    return Err(format!("Journal write failed: {e}. Rollback: {errors}"));
-                }
-            }
-            Err(e)=>{
-                let errors=rollback(&h.entries);
-                if errors=="complete" {if let Some(old)=prior{let _=json_write(&jp,&old);}else if jp.exists(){let _=fs::remove_file(&jp);}}
-                return Err(format!("Apply failed: {e}. Rollback of previously completed files: {errors}. Backups retained."));
-            }
+    // Back up and verify every file before modifying any configuration.
+    let entries=r.plans.iter().map(core::prepare_undo).collect::<Result<Vec<_>,_>>()?;
+    let h=History{game:r.game,entries,time:seconds()};
+    // Persist a recovery record BEFORE the first write. A partially applied batch is recoverable.
+    let archive=root()?.join(format!("transaction-{}-{}.json",h.time,std::process::id()));
+    let archive=core::unique(&archive,"record");
+    core::write_new(&archive,&serde_json::to_vec_pretty(&h).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    json_write(&jp,&h)?;
+    for (p,u) in r.plans.into_iter().zip(&h.entries) {
+        if let Err(e)=core::apply_prepared(p,u){
+            let errors=rollback(&h.entries);
+            if errors=="complete"{if let Some(old)=prior{let _=json_write(&jp,&old);}else if jp.exists(){let _=fs::remove_file(&jp);}}
+            return Err(format!("Apply failed: {e}. Verified rollback: {errors}. Backups and recovery record retained."));
         }
     }
-    append_history(&format!("{} APPLY {} files {}",h.time,h.entries.len(),h.game.name));
-    Ok(h)
+    append_history(&format!("{} APPLY {} files {}",h.time,h.entries.len(),h.game.name));Ok(h)
 }
 fn rollback(entries:&[Undo])->String{
     let errors:Vec<_>=entries.iter().rev().filter_map(|u|core::restore(u).err().map(|e|format!("{}: {e}",u.path.display()))).collect();
@@ -142,7 +138,7 @@ pub fn restore_history(h:&History)->Result<(),String>{
     for u in &h.entries {core::check_restore(u)?;}
     let errors=rollback(&h.entries);
     if errors!="complete"{return Err(format!("Restore incomplete; backups retained: {errors}"));}
-    let p=journal_path()?;if p.exists(){fs::remove_file(p).map_err(|e|e.to_string())?;}
+    let p=journal_path()?;if p.exists(){fs::remove_file(p).map_err(|e|format!("Files restored; journal cleanup failed: {e}"))?;}
     append_history(&format!("{} RESTORE {} files {}",seconds(),h.entries.len(),h.game.name));Ok(())
 }
 fn append_history(s:&str){if let Ok(p)=root(){let p=p.join("history.log");if fs::metadata(&p).map(|m|m.len()>256*1024).unwrap_or(false){return;}if let Ok(mut f)=fs::OpenOptions::new().create(true).append(true).open(p){let _=writeln!(f,"{}",s.replace(['\r','\n']," "));}}}
@@ -156,6 +152,10 @@ pub fn diagnostics()->Result<String,String>{
     if !o.status.success(){return Err("System telemetry unavailable.".into());}
     let j:serde_json::Value=serde_json::from_slice(&o.stdout).map_err(|e|e.to_string())?;
     let mut s=format!("SYSTEM SNAPSHOT (not a gameplay benchmark)\nCPU total: {}%\nRAM: {} / {} GiB\nVideo-controller reported display modes: {}\n",j["cpu"],j["ramUsed"],j["ramTotal"],j["displays"]);
+    let generic=r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $e=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine); $m=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Select-Object Name,DedicatedUsage,SharedUsage); @{maxEngine=($e | Measure-Object UtilizationPercentage -Maximum).Maximum;adapterMemory=$m}|ConvertTo-Json -Depth 4 -Compress"#;
+    if let Ok(o)=core::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",generic]).output(){
+        if o.status.success(){if let Ok(j)=serde_json::from_slice::<serde_json::Value>(&o.stdout){s.push_str(&format!("WDDM max reported engine instance utilization: {}% (not whole-GPU utilization)\nAdapter dedicated/shared memory bytes: {}\n",j["maxEngine"],j["adapterMemory"]));}}
+    }
     if let Ok(o)=core::command("nvidia-smi.exe").args(["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu","--format=csv,noheader,nounits"]).output(){
         if o.status.success(){s.push_str("\nNVIDIA snapshot: name, GPU %, VRAM used MiB, total MiB, temperature C\n");s.push_str(&String::from_utf8_lossy(&o.stdout));}
     }
@@ -217,6 +217,10 @@ mod tests{
     #[test]fn benchmark_fixture(){
         let p=std::env::temp_dir().join(format!("og-v2-bench-{}",std::process::id()));let mut s=String::from("Application,ProcessID,SwapChainAddress,MsBetweenPresents,MsCPUBusy,MsGPUBusy\n");
         for _ in 0..1000{s.push_str("cod.exe,1,abc,10,3,6\n");}fs::write(&p,s).unwrap();let b=benchmark(&p,"cod.exe").unwrap();assert_eq!(b.avg,100.0);assert_eq!(b.low1,100.0);assert_eq!(b.low01,Some(100.0));assert!(compare(&b,&b).contains("+0.00%"));fs::remove_file(p).unwrap();
+    }
+    #[test]fn rejects_mixed_benchmark_streams(){
+        let p=std::env::temp_dir().join(format!("og-v2-mixed-{}",std::process::id()));let mut s=String::from("Application,ProcessID,SwapChainAddress,MsBetweenPresents\n");
+        for i in 0..100{s.push_str(&format!("cod.exe,1,{},10\n",i%2));}fs::write(&p,s).unwrap();assert!(benchmark(&p,"cod.exe").is_err());fs::remove_file(p).unwrap();
     }
     #[test]fn format_validation(){let p=std::env::temp_dir().join(format!("og-v2-{}.json",std::process::id()));fs::write(&p,b"{bad").unwrap();assert!(inspect(&p).is_err());fs::write(&p,b"{\"graphics\":1}").unwrap();assert!(inspect(&p).is_ok());fs::remove_file(p).unwrap();}
 }
