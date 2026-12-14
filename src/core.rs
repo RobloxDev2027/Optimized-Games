@@ -1,4 +1,20 @@
-use std::{collections::{BTreeSet, HashSet}, env, fs, io::{self, Read, Write}, path::{Path, PathBuf}, process::Command, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::HashSet,fs,path::{Path,PathBuf}};
+mod discovery;
+mod hardware;
+mod storage;
+mod research;
+pub use discovery::{scan,discover};
+pub use hardware::{detect,memory_snapshot};
+pub use research::lookup;
+pub use storage::{command,prepare_undo,apply_prepared,check_restore,restore};
+pub(crate) use storage::{digest,read_bounded,replace,write_new,unique};
+use storage::text_file;
+#[cfg(test)]
+use discovery::{tokens,value,safe_component};
+#[cfg(test)]
+use storage::apply;
+#[cfg(test)]
+use std::time::{SystemTime,UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Game { pub id: String, pub name: String, pub dir: PathBuf, pub library: PathBuf }
@@ -58,7 +74,7 @@ impl Plan {
         let _=writeln!(out,"Optimized Games — manual optimization\nFile: {}\nClose the game. Make a separate backup. Recheck that current values still match before editing. Replace only the specified lines; preserve encoding and other settings. Do not add missing keys. Save, reopen the game and benchmark.\n",self.path.display());
         for r in &self.audit.rows {
             if !r.changed {continue;}
-            let _=writeln!(out,"Line {} {} — {}\nWhy: {}\nFind: {}\nReplace with: {}\n",r.line,r.section,r.key,r.reason,r.original_line,r.replacement_line);
+            let _=writeln!(out,"Line {} {} — {}\nCurrent: {} | Recommended: {}\nWhy: {}\nFind: {}\nReplace with: {}\n",r.line,r.section,r.key,r.current,r.recommended,r.reason,r.original_line,r.replacement_line);
         }
         if self.changes.is_empty(){out.push_str("No changes recommended for the settings found.\n");}
         if !self.audit.missing.is_empty(){let _=writeln!(out,"Unavailable (do not add): {}",self.audit.missing.join(", "));}
@@ -78,196 +94,6 @@ pub struct Plan { pub path: PathBuf, pub before: Vec<u8>, pub after: Vec<u8>, pu
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Undo { pub path: PathBuf, pub backup: PathBuf, before_hash:[u8;32], after_hash:[u8;32] }
 
-pub fn command(name: &str) -> Command {
-    let mut c = Command::new(name);
-    #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(0x08000000); }
-    c
-}
-fn text_file(p: &Path, limit: u64) -> io::Result<String> {
-    let mut s = String::new();
-    let f = fs::File::open(p)?;
-    f.take(limit + 1).read_to_string(&mut s)?;
-    if s.len() as u64 > limit { return Err(io::Error::new(io::ErrorKind::InvalidData, "File exceeds limit")); }
-    Ok(s)
-}
-fn tokens(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        match c {
-            '"' => {
-                let mut v = String::new();
-                while let Some(x) = it.next() {
-                    if x == '"' { break; }
-                    if x == '\\' {
-                        match it.peek().copied() {
-                            Some('\\' | '"') => v.push(it.next().unwrap()),
-                            _ => v.push(x),
-                        }
-                    } else { v.push(x); }
-                }
-                out.push(v);
-            }
-            '{' | '}' => out.push(c.to_string()),
-            '/' if it.peek() == Some(&'/') => { for x in it.by_ref() { if x == '\n' { break; } } }
-            _ => {}
-        }
-    }
-    out
-}
-fn value(t: &[String], key: &str) -> Option<String> {
-    t.windows(2).find(|w| w[0].eq_ignore_ascii_case(key)).map(|w| w[1].clone())
-}
-fn steam_roots(extra: &str) -> BTreeSet<PathBuf> {
-    let mut roots = BTreeSet::new();
-    for name in ["ProgramFiles(x86)", "ProgramFiles"] {
-        if let Some(p) = env::var_os(name) { roots.insert(PathBuf::from(p).join("Steam")); }
-    }
-    #[cfg(windows)]
-    for (key, name) in [(r"HKCU\Software\Valve\Steam", "SteamPath"), (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"), (r"HKLM\SOFTWARE\Valve\Steam", "InstallPath")] {
-        if let Ok(o) = command("reg.exe").args(["query", key, "/v", name]).output() {
-            if o.status.success() {
-                for line in String::from_utf8_lossy(&o.stdout).lines() {
-                    if let Some((_, p)) = line.split_once("REG_SZ") { roots.insert(PathBuf::from(p.trim())); }
-                }
-            }
-        }
-    }
-    if !extra.trim().is_empty() { roots.insert(PathBuf::from(extra.trim())); }
-    let mut libs = BTreeSet::new();
-    for root in roots {
-        if !root.join("steamapps").is_dir() { continue; }
-        for p in [root.join("steamapps/libraryfolders.vdf"), root.join("config/libraryfolders.vdf")] {
-            if let Ok(s) = text_file(&p, 4*1024*1024) {
-                for w in tokens(&s).windows(2) {
-                    if w[0].eq_ignore_ascii_case("path") || (w[0].parse::<u32>().is_ok() && Path::new(&w[1]).is_absolute()) {
-                        let p = PathBuf::from(&w[1]);
-                        if p.join("steamapps").is_dir() { libs.insert(p); }
-                    }
-                }
-            }
-        }
-        libs.insert(root);
-    }
-    libs
-}
-fn safe_component(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', ':'])
-}
-pub fn scan(extra: &str) -> (Vec<Game>, usize) {
-    let libs = steam_roots(extra);
-    let mut games = Vec::new();
-    let mut seen = HashSet::new();
-    for lib in &libs {
-        let Ok(entries) = fs::read_dir(lib.join("steamapps")) else { continue };
-        for e in entries.flatten() {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            if !n.starts_with("appmanifest_") || !n.ends_with(".acf") { continue; }
-            let Ok(s) = text_file(&e.path(), 1024*1024) else { continue };
-            let t = tokens(&s);
-            let (Some(id), Some(name), Some(folder)) = (value(&t, "appid"), value(&t, "name"), value(&t, "installdir")) else { continue };
-            if !safe_component(&folder) || id.parse::<u32>().is_err() { continue; }
-            let dir = lib.join("steamapps/common").join(folder);
-            if dir.is_dir() && seen.insert((id.clone(), fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()))) {
-                games.push(Game { id, name, dir, library: lib.clone() });
-            }
-        }
-    }
-    games.sort_by_cached_key(|g| g.name.to_lowercase());
-    (games, libs.len())
-}
-pub fn detect() -> Result<Specs, String> {
-    let script = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $c=Get-CimInstance Win32_Processor; $g=Get-CimInstance Win32_VideoController; $m=Get-CimInstance Win32_ComputerSystem; @{cpu=($c.Name -join ' / ');gpu=($g.Name -join ' / ');ram=[int][math]::Round($m.TotalPhysicalMemory/1GB);threads=[int](($c | Measure-Object NumberOfLogicalProcessors -Sum).Sum)} | ConvertTo-Json -Compress"#;
-    let o = command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",script]).output().map_err(|e| e.to_string())?;
-    if !o.status.success() { return Err("Hardware query failed. Enter specifications manually.".into()); }
-    let j: serde_json::Value = serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
-    let gpu = j["gpu"].as_str().unwrap_or("").to_owned();
-    let mut vram = 0;
-    if gpu.to_lowercase().contains("nvidia") {
-        if let Ok(o) = command("nvidia-smi.exe").args(["--query-gpu=memory.total","--format=csv,noheader,nounits"]).output() {
-            if o.status.success() {
-                vram = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse::<u32>().ok()).max().unwrap_or(0).div_ceil(1024);
-            }
-        }
-    }
-    Ok(Specs { cpu: j["cpu"].as_str().unwrap_or("").into(), gpu, ram: j["ram"].as_u64().unwrap_or(0) as u32, threads: j["threads"].as_u64().unwrap_or(0) as u32, vram, fps: 0 })
-}
-fn normalized(s: &str) -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect() }
-fn candidate(p: &Path) -> bool {
-    let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    if n.contains("backup") || n.contains("default") || n.contains("ogbak") { return false; }
-    let ext = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    if !["ini","cfg","cst","txt","txt0","txt1","vdf","json","xml","toml","yaml","yml"].contains(&ext.as_str()) { return false; }
-    if n.starts_with("s.1.0.cod") {return true;}
-    ["config","setting","graphic","video","option","render","display","prefs"].iter().any(|x| n.contains(x))
-}
-fn walk(root: &Path, depth: u8, budget: &mut usize, out: &mut BTreeSet<PathBuf>) {
-    if depth == 0 || *budget == 0 { return; }
-    let Ok(rd) = fs::read_dir(root) else { return };
-    for e in rd.flatten() {
-        if *budget == 0 { break; }
-        *budget -= 1;
-        let Ok(t) = e.file_type() else { continue };
-        let p = e.path();
-        if t.is_symlink() { continue; }
-        if t.is_file() && candidate(&p) {
-            if e.metadata().map(|m| m.len() <= 2*1024*1024).unwrap_or(false) { out.insert(p); }
-        } else if t.is_dir() && !["content","paks","assets","mods","workshop","zone","logs","binaries","shadercache","screenshots","saves","savegames"].contains(&e.file_name().to_string_lossy().to_lowercase().as_str()) {
-            #[cfg(windows)] {
-                use std::os::windows::fs::MetadataExt;
-                if e.metadata().map(|m| m.file_attributes() & 0x400 != 0).unwrap_or(true) { continue; }
-            }
-            walk(&p, depth-1, budget, out);
-        }
-    }
-}
-pub fn discover(g: &Game, extra: &str) -> Vec<PathBuf> {
-    let mut roots = BTreeSet::new();
-    roots.insert(g.dir.clone());
-    for sub in ["players","cfg","Config","Saved/Config"] { roots.insert(g.dir.join(sub)); }
-    let mut user_roots = Vec::new();
-    for key in ["LOCALAPPDATA","APPDATA","USERPROFILE","OneDrive","OneDriveConsumer","OneDriveCommercial"] {
-        if let Some(p) = env::var_os(key) {
-            let p = PathBuf::from(p);
-            if key == "LOCALAPPDATA" || key == "APPDATA" { user_roots.push(p); }
-            else { user_roots.push(p.join("Documents")); if key == "USERPROFILE" { user_roots.push(p.join("Saved Games")); } }
-        }
-    }
-    let aliases = match g.id.as_str() {
-        "1938090" | "2519060" | "3595270" => vec!["Call of Duty", "Call of Duty MWIII", "Call of Duty Modern Warfare", "Activision/Call of Duty"],
-        "2074920" => vec!["M1"],
-        "730" => vec!["Counter-Strike 2"],
-        _ => vec![],
-    };
-    let name = normalized(&g.name);
-    let folder = normalized(&g.dir.file_name().unwrap_or_default().to_string_lossy());
-    for root in user_roots {
-        for alias in &aliases { roots.insert(root.join(alias)); }
-        if let Ok(rd) = fs::read_dir(root) {
-            for e in rd.flatten().take(4096) {
-                let n = normalized(&e.file_name().to_string_lossy());
-                if !n.is_empty() && (n == name || n == folder) { roots.insert(e.path()); }
-            }
-        }
-    }
-    let mut steam = steam_roots("");
-    steam.insert(g.library.clone());
-    for root in steam {
-        if let Ok(rd) = fs::read_dir(root.join("userdata")) {
-            for e in rd.flatten().take(128) { roots.insert(e.path().join(&g.id).join("local/cfg")); }
-        }
-    }
-    if !extra.trim().is_empty() {
-        let p = PathBuf::from(extra.trim());
-        if p.is_file() { return vec![p]; }
-        if p.is_dir() { roots.insert(p); }
-    }
-    let mut out = BTreeSet::new();
-    let mut budget=22000;
-    for r in roots {if budget==0{break;}let mut local=budget.min(3500);let initial=local;walk(&r,5,&mut local,&mut out);budget-=initial-local;}
-    out.into_iter().take(500).collect()
-}
 pub fn level(s: &Specs, mode: Mode) -> u32 {
     let gpu = s.gpu.to_lowercase();
     let known_mid = ["rtx 3060","rtx 4060","rtx 5060","rx 6600","rx 7600","arc a750","arc b580"].iter().any(|x| gpu.contains(x));
@@ -434,118 +260,6 @@ pub fn preview_custom(g:&Game,p:&Path,s:&Specs,mode:Mode,goals:Goals,overrides:&
     if src.contains('\0') {return Err("Binary or unsupported encoding.".into());}
     let (after,changes,audit)=rewrite_audit(&src,a,&rules)?;
     Ok(Plan{path:p,before:src.into_bytes(),after:after.into_bytes(),changes,audit})
-}
-pub(crate) fn digest(bytes:&[u8])->[u8;32] {
-    use sha2::{Digest,Sha256};
-    Sha256::digest(bytes).into()
-}
-pub(crate) fn read_bounded(p:&Path)->Result<Vec<u8>,String> {
-    let f=fs::File::open(p).map_err(|e|e.to_string())?;
-    let mut bytes=Vec::new();
-    f.take(2*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-    if bytes.len()>2*1024*1024 {return Err("Configuration exceeds size limit.".into());}
-    Ok(bytes)
-}
-pub fn memory_snapshot()->Option<(usize,usize)> {
-    #[cfg(windows)] {
-        use std::{ffi::c_void,mem::size_of};
-        #[repr(C)]
-        #[derive(Default)]
-        struct Counters { cb:u32, faults:u32, peak_ws:usize, ws:usize, peak_paged:usize, paged:usize, peak_nonpaged:usize, nonpaged:usize, pagefile:usize, peak_pagefile:usize, private_usage:usize }
-        #[link(name="kernel32")]
-        extern "system" {
-            fn GetCurrentProcess()->*mut c_void;
-            fn K32GetProcessMemoryInfo(process:*mut c_void,counters:*mut Counters,cb:u32)->i32;
-        }
-        let mut c=Counters{cb:size_of::<Counters>() as u32,..Default::default()};
-        let ok=unsafe{K32GetProcessMemoryInfo(GetCurrentProcess(),&mut c,c.cb)};
-        if ok!=0 {return Some((c.ws,c.private_usage));}
-    }
-    None
-}
-pub(crate) fn unique(p:&Path, tag:&str) -> PathBuf {
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let mut n = p.as_os_str().to_owned(); n.push(format!(".{tag}.{}.{t}",std::process::id())); PathBuf::from(n)
-}
-pub(crate) fn write_new(p:&Path, data:&[u8]) -> io::Result<()> {
-    let mut f = fs::OpenOptions::new().create_new(true).write(true).open(p)?;
-    f.write_all(data)?; f.sync_all()
-}
-pub(crate) fn replace(p:&Path, expected:&[u8], bytes:&[u8]) -> Result<(),String> {
-    let tmp=unique(p,"ogtmp");
-    let result=(|| -> io::Result<()> {
-        write_new(&tmp,bytes)?;
-        fs::set_permissions(&tmp,fs::metadata(p)?.permissions())?;
-        if read_bounded(p).map_err(io::Error::other)? != expected { return Err(io::Error::other("File changed since preview")); }
-        fs::rename(&tmp,p)
-    })();
-    if result.is_err() { let _=fs::remove_file(&tmp); }
-    result.map_err(|e|e.to_string())
-}
-pub fn prepare_undo(plan:&Plan)->Result<Undo,String>{
-    if plan.before==plan.after||plan.changes.is_empty(){return Err("No changes needed; file untouched.".into());}
-    if read_bounded(&plan.path)?!=plan.before{return Err("File changed. Review again.".into());}
-    let backup=unique(&plan.path,"ogbak");
-    write_new(&backup,&plan.before).map_err(|e|e.to_string())?;
-    let u=Undo{path:plan.path.clone(),backup,before_hash:digest(&plan.before),after_hash:digest(&plan.after)};
-    if digest(&read_bounded(&u.backup)?)!=u.before_hash{return Err("Backup verification failed.".into());}
-    Ok(u)
-}
-pub fn apply_prepared(plan:Plan,u:&Undo)->Result<(),String>{
-    if plan.path!=u.path||digest(&plan.before)!=u.before_hash||digest(&plan.after)!=u.after_hash{return Err("Prepared journal does not match review.".into());}
-    if digest(&read_bounded(&u.backup)?)!=u.before_hash{return Err("Prepared backup changed.".into());}
-    replace(&u.path,&plan.before,&plan.after).map_err(|e|format!("{e}; backup: {}",u.backup.display()))?;
-    if digest(&read_bounded(&u.path)?)!=u.after_hash{return Err(format!("Write verification failed; backup: {}",u.backup.display()));}
-    Ok(())
-}
-#[cfg(test)]
-pub fn apply(plan:Plan)->Result<Undo,String>{let u=prepare_undo(&plan)?;apply_prepared(plan,&u)?;Ok(u)}
-pub fn check_restore(u:&Undo)->Result<(),String>{
-    if digest(&read_bounded(&u.backup)?)!=u.before_hash{return Err("Backup changed; restore refused.".into());}
-    let h=digest(&read_bounded(&u.path)?);
-    if h!=u.before_hash&&h!=u.after_hash{return Err("Current config changed; restore refused.".into());}
-    Ok(())
-}
-pub fn restore(u:&Undo)->Result<(),String>{
-    let original=read_bounded(&u.backup)?;
-    if digest(&original)!=u.before_hash{return Err("Backup changed; restore refused.".into());}
-    let current=read_bounded(&u.path)?;let h=digest(&current);
-    if h==u.before_hash{return Ok(());}
-    if h!=u.after_hash{return Err("Current config changed; restore refused to avoid overwriting newer edits.".into());}
-    replace(&u.path,&current,&original)?;
-    if digest(&read_bounded(&u.path)?)!=u.before_hash{return Err("Restore verification failed; backup retained.".into());}
-    Ok(())
-}
-pub fn lookup(name:&str) -> Result<String,String> {
-    let agent=ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(10)).user_agent("Optimized-Games/2.0 (config research)").build();
-    let url="https://www.pcgamingwiki.com/w/api.php";
-    let search=agent.get(url).query("action","query").query("list","search").query("srsearch",name).query("srlimit","5").query("format","json").call().map_err(|e|e.to_string())?;
-    let j:serde_json::Value=serde_json::from_reader(search.into_reader().take(512*1024)).map_err(|e|e.to_string())?;
-    let titles=j["query"]["search"].as_array().ok_or("No search results")?;
-    let mut out=String::new();
-    for t in titles {
-        if let Some(title)=t["title"].as_str() {
-            out.push_str(title); out.push('\n');
-            if let Some(id)=t["pageid"].as_u64() { out.push_str(&format!("https://www.pcgamingwiki.com/wiki/Special:Redirect/page/{id}\n")); }
-        }
-    }
-    if let Some(title)=titles.first().and_then(|t|t["title"].as_str()) {
-        let response=agent.get(url).query("action","parse").query("page",title).query("prop","sections").query("format","json").call();
-        if let Ok(r)=response {
-            if let Ok(j)=serde_json::from_reader::<_,serde_json::Value>(r.into_reader().take(512*1024)) {
-                if let Some(secs)=j["parse"]["sections"].as_array() {
-                    if let Some(idx)=secs.iter().find(|s|s["line"].as_str().unwrap_or("").to_lowercase().contains("configuration file")).and_then(|s|s["index"].as_str()) {
-                        if let Ok(r)=agent.get(url).query("action","parse").query("page",title).query("section",idx).query("prop","wikitext").query("format","json").call() {
-                            if let Ok(j)=serde_json::from_reader::<_,serde_json::Value>(r.into_reader().take(512*1024)) {
-                                if let Some(t)=j["parse"]["wikitext"]["*"].as_str() { out.push_str("\nPossible config location (unverified wiki markup):\n"); out.extend(t.chars().take(5000)); }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if out.is_empty() { Err("No wiki results. Use browser search.".into()) } else { Ok(out) }
 }
 #[cfg(test)]
 mod tests {

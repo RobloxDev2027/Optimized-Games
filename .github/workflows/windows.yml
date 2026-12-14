@@ -1,4 +1,4 @@
-name: Windows V2.0
+name: Windows V2.1
 on:
   push:
     branches: [main]
@@ -20,10 +20,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/optimized-games.exe dist/Optimized-Games-v2.0.exe
-          Get-FileHash dist/Optimized-Games-v2.0.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
+          Copy-Item target/release/optimized-games.exe dist/Optimized-Games-v2.1.exe
+          Get-FileHash dist/Optimized-Games-v2.1.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Optimized-Games-v2.0-Windows-x64
+          name: Optimized-Games-v2.1-Windows-x64
           path: dist/
           if-no-files-found: error

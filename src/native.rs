@@ -26,16 +26,16 @@ struct Ui {
     review:nwg::Button,apply:nwg::Button,confirm:nwg::CheckBox,restore:nwg::Button,
     report_label:nwg::Label,report:nwg::TextBox,copy:nwg::Button,history:nwg::Button,research:nwg::Button,diagnostics:nwg::Button,
     bench_label:nwg::Label,bench_path:nwg::TextInput,bench_exe:nwg::TextInput,before:nwg::Button,after:nwg::Button,compare:nwg::Button,
-    status:nwg::Label,
+    status:nwg::Label, capture_before:nwg::Button,capture_after:nwg::Button,updates:nwg::Button,
 }
 impl Ui {
     fn build(p:&Preferences)->Result<Self,nwg::NwgError>{
         let mut u=Self::default();
-        nwg::Window::builder().flags(nwg::WindowFlags::WINDOW|nwg::WindowFlags::VISIBLE).size((1240,830)).position((40,40)).title("Optimized Games 2.0 | Native Windows").build(&mut u.window)?;
+        nwg::Window::builder().flags(nwg::WindowFlags::WINDOW|nwg::WindowFlags::VISIBLE).size((1240,880)).position((40,40)).title("Optimized Games 2.1 | Clean native engine").build(&mut u.window)?;
         macro_rules! label {($id:ident,$text:expr)=>{nwg::Label::builder().parent(&u.window).text($text).build(&mut u.$id)?;};}
         macro_rules! button {($id:ident,$text:expr)=>{nwg::Button::builder().parent(&u.window).text($text).build(&mut u.$id)?;};}
         macro_rules! input {($id:ident,$text:expr)=>{nwg::TextInput::builder().parent(&u.window).text($text).build(&mut u.$id)?;};}
-        label!(title,"OPTIMIZED GAMES  /  2.0  —  SELECT  ·  AUDIT  ·  OPTIMIZE  ·  VERIFY");
+        label!(title,"OPTIMIZED GAMES  /  2.1  —  SELECT  ·  AUDIT  ·  OPTIMIZE  ·  VERIFY");
         label!(library_label,"01   STEAM LIBRARY");
         input!(search,"");input!(steam,&p.steam);button!(scan,"Scan Steam");
         nwg::ListBox::builder().parent(&u.window).build(&mut u.games)?;
@@ -59,8 +59,8 @@ impl Ui {
         label!(report_label,"05   AUDIT / MANUAL GUIDE / RESULTS   —   read-only, selectable text");
         nwg::TextBox::builder().parent(&u.window).readonly(true).limit(262144).text("Select an installed game and a profile. Click Find / refresh if you need an exact path. Check selected files to see current values, recommended values, reasons and exact replacement lines. No config is edited until you confirm and apply.").build(&mut u.report)?;
         button!(copy,"Copy report");button!(history,"History / backups");button!(research,"Config research");button!(diagnostics,"System snapshot");
-        label!(bench_label,"06   BENCHMARK   PresentMon CSV path + exact executable name");
-        input!(bench_path,"");input!(bench_exe,"");button!(before,"Import BEFORE");button!(after,"Import AFTER");button!(compare,"Compare / advice");
+        label!(bench_label,"06   BENCHMARK   CSV (Import) or trusted PresentMon.exe (Capture) + game executable name");
+        input!(bench_path,"");input!(bench_exe,"");button!(before,"Import BEFORE");button!(after,"Import AFTER");button!(compare,"Compare / advice");button!(capture_before,"Capture BEFORE (30s)");button!(capture_after,"Capture AFTER (30s)");button!(updates,"Check release");
         label!(status,"Starting native interface...");
         nwg::Notice::builder().parent(&u.window).build(&mut u.notice)?;
         let mut l=nwg::GridLayout::builder().parent(&u.window).spacing(5).min_size([980,680]);
@@ -78,13 +78,13 @@ impl Ui {
         item!(file_hint,0,18,3,1);item!(confirm,3,18,9,1);
         item!(copy,0,19,3,1);item!(history,3,19,3,1);item!(research,6,19,3,1);item!(diagnostics,9,19,3,1);
         item!(bench_label,0,20,12,1);item!(bench_path,0,21,7,1);item!(bench_exe,7,21,5,1);
-        item!(before,0,22,4,1);item!(after,4,22,4,1);item!(compare,8,22,4,1);item!(status,0,23,12,1);
+        item!(before,0,22,4,1);item!(after,4,22,4,1);item!(compare,8,22,4,1);item!(capture_before,0,23,4,1);item!(capture_after,4,23,4,1);item!(updates,8,23,4,1);item!(status,0,24,12,1);
         l.build(&u.layout)?;
         Ok(u)
     }
     fn set_busy(&self,busy:bool){
         let enabled=!busy;
-        for b in [&self.scan,&self.discover,&self.detect,&self.save,&self.help,&self.review,&self.apply,&self.restore,&self.copy,&self.history,&self.research,&self.diagnostics,&self.before,&self.after,&self.compare]{b.set_enabled(enabled);}
+        for b in [&self.scan,&self.discover,&self.detect,&self.save,&self.help,&self.review,&self.apply,&self.restore,&self.copy,&self.history,&self.research,&self.diagnostics,&self.before,&self.after,&self.compare,&self.capture_before,&self.capture_after,&self.updates]{b.set_enabled(enabled);}
         for x in [&self.search,&self.steam,&self.extra,&self.cpu,&self.gpu,&self.ram,&self.threads,&self.vram,&self.fps,&self.overrides,&self.bench_path,&self.bench_exe]{x.set_enabled(enabled);}
         self.games.set_enabled(enabled);self.files.set_enabled(enabled);self.goals.set_enabled(enabled);self.profile.set_enabled(enabled);self.confirm.set_enabled(enabled);
     }
@@ -118,10 +118,10 @@ impl Ui {
         let q=self.search.text().to_lowercase();
         s.shown=s.games.iter().enumerate().filter_map(|(i,g)|g.name.to_lowercase().contains(&q).then_some(i)).collect();
         self.games.set_collection(s.shown.iter().map(|i|s.games[*i].name.clone()).collect());
-        if let Some(g)=&s.game{self.games.set_selection(s.shown.iter().position(|i|s.games[*i].dir==g.dir));}
+        if let Some(g)=&s.game{let index=s.shown.iter().position(|i|s.games[*i].dir==g.dir);self.games.set_selection(index);if index.is_none(){self.invalidate(s);s.game=None;s.files.clear();self.files.clear();self.game_label.set_text("02   CONFIGURATION FILES");self.text("Select a visible game.");}}
     }
     fn scan(&self,s:&mut State){
-        self.invalidate(s);s.game=None;s.files.clear();s.cache.clear();self.files.clear();self.games.clear();s.shown.clear();s.games.clear();
+        self.invalidate(s);s.game=None;s.files.clear();s.cache.clear();s.before=None;s.after=None;self.game_label.set_text("02   CONFIGURATION FILES");self.text("Scanning installed games...");self.files.clear();self.games.clear();s.shown.clear();s.games.clear();
         let path=self.steam.text();self.task(s,"Reading Steam manifests...",move||{let t=Instant::now();let (g,n)=core::scan(&path);ResultEvent::Games(g,n,t.elapsed().as_millis())});
     }
     fn show_files(&self,s:&mut State,g:Game,files:Vec<PathBuf>){
@@ -132,7 +132,7 @@ impl Ui {
         self.text(&format!("{}\nSteam AppID {}\nInstall: {}\n\nSelect one or more file rows. EDIT means a known adapter; VIEW is read-only. Exact paths:\n{}",g.name,g.id,g.dir.display(),s.files.iter().enumerate().map(|(i,p)|format!("{}: {}",i+1,p.display())).collect::<Vec<_>>().join("\n")));
     }
     fn discover(&self,s:&mut State,g:Game,refresh:bool){
-        self.invalidate(s);s.game=Some(g.clone());s.files.clear();self.files.clear();
+        self.invalidate(s);if s.game.as_ref().is_none_or(|old|old.id!=g.id||old.dir!=g.dir){s.before=None;s.after=None;}s.game=Some(g.clone());s.files.clear();self.files.clear();
         let extra=self.extra.text();
         if !refresh&&extra.trim().is_empty(){
             if let Some((t,files))=s.cache.get(&g.dir){if t.elapsed()<Duration::from_secs(180){let f=files.clone();self.show_files(s,g,f);self.status("Cached config paths; contents are re-read for every review.");return;}}
@@ -170,7 +170,7 @@ impl Ui {
     }
 }
 pub fn run()->Result<(),String>{
-    let start=Instant::now();nwg::init().map_err(|e|e.to_string())?;nwg::Font::set_global_family("Segoe UI").map_err(|e|e.to_string())?;
+    let start=Instant::now();let _instance=engine::instance_lock()?;nwg::init().map_err(|e|e.to_string())?;nwg::Font::set_global_family("Segoe UI").map_err(|e|e.to_string())?;
     let prefs=engine::load_prefs();
     let ui=Rc::new(Ui::build(&prefs).map_err(|e|e.to_string())?);
     let (tx,rx)=mpsc::channel();let state=Rc::new(RefCell::new(State{tx,rx,busy:false,games:vec![],shown:vec![],files:vec![],game:None,cache:HashMap::new(),research:HashMap::new(),prefs,review:None,before:None,after:None,history:engine::last_history(),start_ms:start.elapsed().as_millis(),restore_armed:false}));
@@ -215,7 +215,7 @@ pub fn run()->Result<(),String>{
             }
             else if handle==u.apply.handle{
                 if !u.confirmed(){u.status("Confirm the game is closed and the reviewed files belong to it.");return;}
-                if let Some(r)=s.review.take(){u.task(&mut s,"Checking running processes, backups and applying...",move||ResultEvent::Applied(engine::apply_review(r)));}
+                if let Some(r)=s.review.take(){u.task(&mut s,"Rechecking reviewed hashes, game processes and backups...",move||ResultEvent::Applied(engine::apply_review(r)));}
             }
             else if handle==u.restore.handle{
                 // Require the exact backup target to be displayed and separately confirmed.
@@ -226,12 +226,18 @@ pub fn run()->Result<(),String>{
                     u.invalidate(&mut s);u.task(&mut s,"Verifying and restoring the last batch...",move||ResultEvent::Restored(engine::restore_history(&h)));
                 }
             }
-            else if handle==u.copy.handle{let _=nwg::Clipboard::set_data_text(&u.window,&u.report.text());u.status("Report copied to clipboard.");}
+            else if handle==u.copy.handle{let _=nwg::Clipboard::set_data_text(&u.window,&u.report.text());u.status("Clipboard copy requested; Ctrl+C also works on selected report text.");}
             else if handle==u.history.handle{u.invalidate(&mut s);u.text(&engine::history_report());s.restore_armed=true;u.status("Local history and last restorable batch.");}
             else if handle==u.research.handle{
                 if let Some(g)=s.game.clone(){u.research_game(&mut s,g);}else{u.status("Select a game first.");}
             }
             else if handle==u.diagnostics.handle{u.invalidate(&mut s);u.task(&mut s,"Reading Windows hardware counters...",||ResultEvent::Text(engine::diagnostics().unwrap_or_else(|e|e)));}
+            else if handle==u.updates.handle{u.invalidate(&mut s);u.task(&mut s,"Checking official GitHub release...",||ResultEvent::Text(engine::update_report()));}
+            else if handle==u.capture_before.handle||handle==u.capture_after.handle{
+                u.invalidate(&mut s);let after=handle==u.capture_after.handle;let p=PathBuf::from(u.bench_path.text().trim().trim_matches('"'));let exe=u.bench_exe.text();
+                if after{s.after=None;}else{s.before=None;}
+                u.task(&mut s,"Capture starts in 5 seconds; switch to the running game. Capturing for 30 seconds...",move||ResultEvent::Benchmark(after,engine::capture(&p,&exe)));
+            }
             else if handle==u.before.handle||handle==u.after.handle{
                 u.invalidate(&mut s);let after=handle==u.after.handle;let p=PathBuf::from(u.bench_path.text().trim().trim_matches('"'));let exe=u.bench_exe.text();
                 if after{s.after=None;}else{s.before=None;}
