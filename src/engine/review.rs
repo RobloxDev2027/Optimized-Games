@@ -17,7 +17,7 @@ impl Review {
 pub fn review(game:Game,paths:Vec<PathBuf>,prefs:Preferences,overrides:Vec<(String,String)>)->Result<Review,String>{
     if paths.is_empty()||paths.len()>8{return Err("Select 1–8 files for review.".into());}
     let mut prefs=prefs;if prefs.profile==7{prefs.specs.fps=prefs.specs.fps.min(60);for (k,v) in &overrides{if ["maxfps","maxfpsingame","frameratelimit"].contains(&k.to_ascii_lowercase().as_str())&&v.parse::<f64>().ok().is_some_and(|n|n>60.0){return Err("Power efficiency profile caps gameplay at 60 FPS; choose another profile for higher overrides.".into());}}}
-    let mut seen=BTreeSet::new();let mut plans=Vec::new();let mut report=String::new();let mut changed=0;
+    let mut seen=BTreeSet::new();let mut plans=Vec::new();let mut report=String::new();let mut changed=0;let mut matched=0;let mut unavailable=0;let mut read_only=0;
     use std::fmt::Write as _;
     let _=writeln!(report,"CONFIGURATION AUDIT — {}\nOnly selected files. Exit the game before editing. Steam Cloud may overwrite local changes. No unknown keys are added.\n",game.name);
     for p in paths {
@@ -25,6 +25,7 @@ pub fn review(game:Game,paths:Vec<PathBuf>,prefs:Preferences,overrides:Vec<(Stri
         if !seen.insert(p.clone()){continue;}
         if report.encode_utf16().count()>240_000{return Err("Report exceeds safe display limit; review fewer files.".into());}
         if !core::supported(&game,&p){
+            read_only+=1;
             let _=writeln!(report,"READ-ONLY: {}\n{}\n",p.display(),inspect(&p).unwrap_or_else(|e|e));continue;
         }
         match core::preview_custom(&game,&p,&prefs.specs,prefs.mode,prefs.goals,&overrides) {
@@ -32,13 +33,18 @@ pub fn review(game:Game,paths:Vec<PathBuf>,prefs:Preferences,overrides:Vec<(Stri
                 let _=writeln!(report,"MATCH: {} | CHANGE: {} | UNAVAILABLE: {} | REQUESTED: {}\n{}",plan.audit.matched,plan.changes.len(),plan.audit.missing.len(),plan.audit.total,plan.manual_report());
                 for row in plan.audit.rows.iter().filter(|r|!r.changed){let _=writeln!(report,"Already matching: {} = {}",row.key,row.current);}
                 report.push('\n');
-                changed+=plan.changes.len();
+                changed+=plan.changes.len();matched+=plan.audit.matched;unavailable+=plan.audit.missing.len();
+                if game.id=="292730"{let _=writeln!(report,"IW7 partial adapter: only tessellation, high-quality depth of field, and opt-in AA reduction are covered. FPS, refresh, resolution, VSync, GPU IDs, input, colors and unknown Dvars are not optimized.");}
                 if !plan.changes.is_empty(){plans.push(ReviewedFile{path:plan.path,before:core::digest(&plan.before),after:core::digest(&plan.after)});}
             }
             Err(e)=>{return Err(format!("Review stopped at {}: {e}. No files modified.",p.display()));}
         }
     }
-    if changed==0{report.push_str("\nNo supported differences found. No write is necessary, or the selected format is read-only.");}
+    let status=if changed>0{"NEEDS OPTIMIZATION — reviewed supported changes available."}
+    else if matched==0{"NOT OPTIMIZED — no supported settings verified."}
+    else if unavailable>0||read_only>0{"PARTIAL MATCH — found supported values match; other settings/files unavailable."}
+    else{"PROFILE MATCH — all requested supported keys match. Not proof of actual FPS improvement."};
+    let _=writeln!(report,"\n{status}\nMatching: {matched} | Proposed changes: {changed} | Missing keys: {unavailable} | Read-only files: {read_only}");
     if report.encode_utf16().count()>240_000{return Err("Report exceeds safe display limit; review fewer files.".into());}
     Ok(Review{game,plans,report,changed,prefs,overrides})
 }

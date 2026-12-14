@@ -31,11 +31,11 @@ struct Ui {
 impl Ui {
     fn build(p:&Preferences)->Result<Self,nwg::NwgError>{
         let mut u=Self::default();
-        nwg::Window::builder().flags(nwg::WindowFlags::WINDOW|nwg::WindowFlags::VISIBLE).size((1240,880)).position((40,40)).title("Optimized Games 2.1.1 | Native engine").build(&mut u.window)?;
+        nwg::Window::builder().flags(nwg::WindowFlags::WINDOW|nwg::WindowFlags::VISIBLE).size((1240,880)).position((40,40)).title("Optimized Games 2.2 | Native engine").build(&mut u.window)?;
         macro_rules! label {($id:ident,$text:expr)=>{nwg::Label::builder().parent(&u.window).text($text).build(&mut u.$id)?;};}
         macro_rules! button {($id:ident,$text:expr)=>{nwg::Button::builder().parent(&u.window).text($text).build(&mut u.$id)?;};}
         macro_rules! input {($id:ident,$text:expr)=>{nwg::TextInput::builder().parent(&u.window).text($text).build(&mut u.$id)?;};}
-        label!(title,"OPTIMIZED GAMES  /  2.1.1  —  SELECT  ·  AUDIT  ·  OPTIMIZE  ·  VERIFY");
+        label!(title,"OPTIMIZED GAMES  /  2.2  —  SELECT  ·  AUDIT  ·  OPTIMIZE  ·  VERIFY");
         label!(library_label,"01   STEAM LIBRARY");
         input!(search,"");input!(steam,&p.steam);button!(scan,"Scan Steam");
         nwg::ListBox::builder().parent(&u.window).build(&mut u.games)?;

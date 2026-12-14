@@ -1,10 +1,10 @@
-# Optimized Games 2.1.1 — Clean native Windows engine
+# Optimized Games 2.2.0 — Clean native Windows engine
 
 Rust 1.89+ · Win32 desktop · Windows 10/11. No OpenGL or embedded browser. This is a test release.
 
 ## Download
 
-Use the latest successful [Windows V2.1.1 CI build](https://github.com/RobloxDev2027/Optimized-Games/actions). Extract the ZIP and run Optimized-Games-v2.1.1.exe. Unsigned binary. Source build: cargo test, cargo build --release.
+Use the latest successful [Windows V2.2 CI build](https://github.com/RobloxDev2027/Optimized-Games/actions). Extract the ZIP and run Optimized-Games-v2.2.exe. Unsigned binary. Source build: cargo test, cargo build --release.
 
 ## Workflow
 
@@ -39,3 +39,6 @@ References: https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleAp
 
 ## V2.1.1 maintenance
 Node 24 Actions: checkout v7.0.1 and upload-artifact v7.0.2 pinned by commit. CI resolves dependencies once and uses the same lockfile for tests and release; the lockfile is included with the build, not committed yet. Build checksum and Rust version are included. Pending transactions block later applies until restored, corrupt journals block writes, and a second process check runs before replacement. Existing completed journals deserialize with pending=false. Discovery rejects malformed manifest IDs, unsafe Windows directory names and duplicate traversal. Stale reviews and power-cap overrides are regression tested. No claim that every possible bug is fixed.
+
+## V2.2 Infinite Warfare (partial adapter)
+Steam AppID 292730, exact install-relative players2/config_mp.cfg only. Numeric setcl parser preserves unrelated lines, BOM and CRLF. Community-documented tessellation (-463063685, 1_Near/2_All) and high-quality depth of field (-455519957, 0/1); optional GPU-workload-only anti-aliasing reduction (-1934945552, observed Filmic SMAA T2x and None), omitted if clarity is selected. No guesses for unknown IDs or FPS unlock. Resolution, refresh rate, mouse, hardware IDs and other settings remain unchanged. Unsupported values block preview. Report distinguishes unsupported/unverified, partial match, profile match and proposed changes. Sources: https://steamcommunity.com/app/292730/discussions/0/276237094317379380/?ctp=5 and https://www.pcgamingwiki.com/wiki/Talk:Call_of_Duty:_Infinite_Warfare. Community mapping only; validate in-game after applying. No full IW7 optimization claim.

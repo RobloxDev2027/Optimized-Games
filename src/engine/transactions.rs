@@ -16,7 +16,7 @@ pub fn game_closed(g:&Game)->Result<(),String>{
     let clean=|s:&str|s.trim_start_matches(r"\\?\").replace('/',"\\").to_ascii_lowercase();
     let dir=clean(&g.dir.to_string_lossy()).trim_end_matches('\\').to_owned()+"\\";
     let canonical=fs::canonicalize(&g.dir).ok().map(|p|clean(&p.to_string_lossy()).trim_end_matches('\\').to_owned()+"\\");
-    let names:&[&str]=match g.id.as_str(){"1938090"|"2519060"|"3595270"=>&["cod.exe","cod23.exe","cod26.exe"],"311210"=>&["blackops3.exe"],"730"=>&["cs2.exe"],_=>&[]};
+    let names:&[&str]=match g.id.as_str(){"1938090"|"2519060"|"3595270"=>&["cod.exe","cod23.exe","cod26.exe"],"311210"=>&["blackops3.exe"],"292730"=>&["iw7_ship.exe","iw7_ship_mp.exe","iw7_ship_sp.exe"],"730"=>&["cs2.exe"],_=>&[]};
     for row in rows {
         let name=row["Name"].as_str().unwrap_or("").to_ascii_lowercase();
         let path=clean(row["ExecutablePath"].as_str().unwrap_or(""));
