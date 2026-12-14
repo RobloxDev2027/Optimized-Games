@@ -1,29 +1,45 @@
-name: Windows V2.1
+name: Windows V2.1.1
 on:
   push:
     branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, Node 24
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: rustup update stable
+      - name: Record toolchain
+        run: |
+          rustc +stable --version
+          cargo +stable --version
+      - name: Resolve dependencies
+        run: cargo +stable generate-lockfile
       - name: Run unit tests
-        run: cargo +stable test
+        run: cargo +stable test --locked
       - name: Build release
-        run: cargo +stable build --release
+        run: cargo +stable build --release --locked
       - name: Stage executable
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/optimized-games.exe dist/Optimized-Games-v2.1.exe
-          Get-FileHash dist/Optimized-Games-v2.1.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
-      - uses: actions/upload-artifact@v4
+          Copy-Item target/release/optimized-games.exe dist/Optimized-Games-v2.1.1.exe
+          $hash = Get-FileHash dist/Optimized-Games-v2.1.1.exe -Algorithm SHA256
+          "$($hash.Hash)  Optimized-Games-v2.1.1.exe" | Set-Content -Encoding ascii dist/SHA256.txt
+          Copy-Item Cargo.lock dist/Cargo.lock
+          rustc +stable --version | Set-Content dist/Rust-version.txt
+          Get-Item dist/Optimized-Games-v2.1.1.exe | Select-Object Name,Length
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2, Node 24
         with:
-          name: Optimized-Games-v2.1-Windows-x64
+          name: Optimized-Games-v2.1.1-Windows-x64
           path: dist/
           if-no-files-found: error

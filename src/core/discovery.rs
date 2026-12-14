@@ -62,7 +62,7 @@ fn steam_roots(extra: &str) -> BTreeSet<PathBuf> {
     libs
 }
 pub(super) fn safe_component(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', ':'])
+    !s.is_empty() && s.trim_end_matches([' ','.'])==s && !s.contains(['/', '\\', ':','\0','<','>','"','|','?','*']) && !s.chars().any(char::is_control) && !["CON","PRN","AUX","NUL","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"].contains(&s.split('.').next().unwrap_or("").to_ascii_uppercase().as_str())
 }
 pub fn scan(extra: &str) -> (Vec<Game>, usize) {
     let libs = steam_roots(extra);
@@ -73,11 +73,11 @@ pub fn scan(extra: &str) -> (Vec<Game>, usize) {
         for e in entries.flatten() {
             let n = e.file_name();
             let n = n.to_string_lossy();
-            if !n.starts_with("appmanifest_") || !n.ends_with(".acf") { continue; }
+            let Some(manifest_id)=n.strip_prefix("appmanifest_").and_then(|n|n.strip_suffix(".acf")) else {continue;};
             let Ok(s) = text_file(&e.path(), 1024*1024) else { continue };
             let t = tokens(&s);
             let (Some(id), Some(name), Some(folder)) = (value(&t, "appid"), value(&t, "name"), value(&t, "installdir")) else { continue };
-            if !safe_component(&folder) || id.parse::<u32>().is_err() { continue; }
+            if !safe_component(&folder) || id.parse::<u32>().is_err() || id!=manifest_id { continue; }
             let dir = lib.join("steamapps/common").join(folder);
             if dir.is_dir() && seen.insert((id.clone(), fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()))) {
                 games.push(Game { id, name, dir, library: lib.clone() });
@@ -90,17 +90,19 @@ pub fn scan(extra: &str) -> (Vec<Game>, usize) {
 fn normalized(s: &str) -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect() }
 fn candidate(p: &Path) -> bool {
     let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    if n.contains("backup") || n.contains("default") || n.contains("ogbak") { return false; }
+    if n.contains("backup") || n.contains("default") || n.contains("ogbak") || n.contains("ogtmp") { return false; }
     let ext = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
     if !["ini","cfg","cst","txt","txt0","txt1","vdf","json","xml","toml","yaml","yml"].contains(&ext.as_str()) { return false; }
     if n.starts_with("s.1.0.cod") {return true;}
     ["config","setting","graphic","video","option","render","display","prefs"].iter().any(|x| n.contains(x))
 }
-fn walk(root: &Path, depth: u8, budget: &mut usize, out: &mut BTreeSet<PathBuf>) {
-    if depth == 0 || *budget == 0 { return; }
-    let Ok(rd) = fs::read_dir(root) else { return };
+fn walk(root: &Path, depth: u8, budget: &mut usize, out: &mut BTreeSet<PathBuf>, visited:&mut HashSet<PathBuf>) {
+    if depth == 0 || *budget == 0 || out.len()>=500 { return; }
+    let Ok(root)=fs::canonicalize(root) else{return;};
+    if !visited.insert(root.clone()){return;}
+    let Ok(rd) = fs::read_dir(&root) else { return };
     for e in rd.flatten() {
-        if *budget == 0 { break; }
+        if *budget == 0 || out.len()>=500 { break; }
         *budget -= 1;
         let Ok(t) = e.file_type() else { continue };
         let p = e.path();
@@ -112,7 +114,7 @@ fn walk(root: &Path, depth: u8, budget: &mut usize, out: &mut BTreeSet<PathBuf>)
                 use std::os::windows::fs::MetadataExt;
                 if e.metadata().map(|m| m.file_attributes() & 0x400 != 0).unwrap_or(true) { continue; }
             }
-            walk(&p, depth-1, budget, out);
+            walk(&p, depth-1, budget, out,visited);
         }
     }
 }
@@ -162,6 +164,6 @@ pub fn discover(g: &Game, extra: &str) -> Vec<PathBuf> {
     let mut visited=HashSet::new();
     let mut ordered:Vec<_>=roots.into_iter().collect();
     ordered.sort_by_key(|p| (p==&g.dir, p.components().count()));
-    for r in ordered {if budget==0{break;}let Ok(r)=fs::canonicalize(r) else {continue;};if !visited.insert(r.clone()){continue;}let mut local=budget.min(3500);let initial=local;walk(&r,5,&mut local,&mut out);budget-=initial-local;}
+    for r in ordered {if budget==0{break;}let Ok(r)=fs::canonicalize(r) else {continue;};let mut local=budget.min(3500);let initial=local;walk(&r,5,&mut local,&mut out,&mut visited);budget-=initial-local;}
     out.into_iter().take(500).collect()
 }

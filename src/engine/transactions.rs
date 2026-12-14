@@ -3,7 +3,7 @@ use super::{Review,settings::{root,json_read,json_write}};
 use serde::{Deserialize,Serialize};
 use std::{fs,io::Write,path::PathBuf,time::{SystemTime,UNIX_EPOCH}};
 #[derive(Clone,Serialize,Deserialize)]
-pub struct History {pub game:Game,pub entries:Vec<Undo>,pub time:u64}
+pub struct History {pub game:Game,pub entries:Vec<Undo>,pub time:u64,#[serde(default)] pub pending:bool}
 fn journal_path()->Result<PathBuf,String>{Ok(root()?.join("last-transaction.json"))}
 pub fn last_history()->Option<History>{journal_path().ok().and_then(|p|json_read(&p).ok())}
 fn seconds()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
@@ -29,15 +29,17 @@ pub fn apply_review(r:Review)->Result<History,String>{
     game_closed(&r.game)?;
     let plans=r.rebuild()?;
     let jp=journal_path()?;
-    let prior=last_history();
+    let prior=if jp.exists(){Some(json_read::<History>(&jp).map_err(|e|format!("Recovery journal unreadable; preserve it and resolve before applying: {e}"))?)}else{None};
+    if prior.as_ref().is_some_and(|h|h.pending){return Err("Unfinished transaction detected. Restore the last batch before applying new changes.".into());}
     // Back up and verify every file before modifying any configuration.
     let entries=plans.iter().map(core::prepare_undo).collect::<Result<Vec<_>,_>>()?;
-    let h=History{game:r.game,entries,time:seconds()};
+    let mut h=History{game:r.game,entries,time:seconds(),pending:true};
     // Persist a recovery record BEFORE the first write. A partially applied batch is recoverable.
     let archive=root()?.join(format!("transaction-{}-{}.json",h.time,std::process::id()));
     let archive=core::unique(&archive,"record");
     core::write_new(&archive,&serde_json::to_vec_pretty(&h).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
     json_write(&jp,&h)?;
+    game_closed(&h.game)?;
     for (p,u) in plans.into_iter().zip(&h.entries) {
         if let Err(e)=core::apply_prepared(p,u){
             let errors=rollback(&h.entries);
@@ -45,6 +47,8 @@ pub fn apply_review(r:Review)->Result<History,String>{
             return Err(format!("Apply failed: {e}. Verified rollback: {errors}. Backups and recovery record retained."));
         }
     }
+    h.pending=false;
+    json_write(&jp,&h).map_err(|e|format!("Configuration applied but completion journal failed: {e}. Restore the pending batch before new changes."))?;
     append_history(&format!("{} APPLY {} files {}",h.time,h.entries.len(),h.game.name));Ok(h)
 }
 fn rollback(entries:&[Undo])->String{
@@ -64,5 +68,5 @@ pub fn restore_history(h:&History)->Result<(),String>{
 fn append_history(s:&str){if let Ok(p)=root(){let p=p.join("history.log");if fs::metadata(&p).map(|m|m.len()>256*1024).unwrap_or(false){return;}if let Ok(mut f)=fs::OpenOptions::new().create(true).append(true).open(p){let _=writeln!(f,"{}",s.replace(['\r','\n']," "));}}}
 pub fn history_report()->String{
     let mut s=root().and_then(|r|core::read_bounded(&r.join("history.log"))).map(|b|String::from_utf8_lossy(&b).into_owned()).unwrap_or_else(|_|"No local history yet.".into());
-    if let Some(h)=last_history(){s.push_str(&format!("\nLast restorable batch: {}\n",h.game.name));for u in h.entries {s.push_str(&format!("{}\nBackup: {}\n",u.path.display(),u.backup.display()));}}s
+    if let Some(h)=last_history(){s.push_str(&format!("\nLast restorable batch: {}\nState: {}\n",h.game.name,if h.pending{"Pending recovery — restore before further optimization"}else{"Completed"}));for u in h.entries {s.push_str(&format!("{}\nBackup: {}\n",u.path.display(),u.backup.display()));}}s
 }

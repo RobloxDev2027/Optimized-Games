@@ -9,20 +9,21 @@ impl Review {
         for p in &self.plans{
             let plan=core::preview_custom(&self.game,&p.path,&self.prefs.specs,self.prefs.mode,self.prefs.goals,&self.overrides)?;
             if core::digest(&plan.before)!=p.before||core::digest(&plan.after)!=p.after{return Err(format!("{} changed since review; no writes made. Review again.",p.path.display()));}
-            plans.push(plan);
+            let mut plan=plan;plan.audit.rows=Vec::new();plans.push(plan);
         }
         Ok(plans)
     }
 }
 pub fn review(game:Game,paths:Vec<PathBuf>,prefs:Preferences,overrides:Vec<(String,String)>)->Result<Review,String>{
     if paths.is_empty()||paths.len()>8{return Err("Select 1–8 files for review.".into());}
-    let mut prefs=prefs;if prefs.profile==7{prefs.specs.fps=prefs.specs.fps.min(60);}
+    let mut prefs=prefs;if prefs.profile==7{prefs.specs.fps=prefs.specs.fps.min(60);for (k,v) in &overrides{if ["maxfps","maxfpsingame","frameratelimit"].contains(&k.to_ascii_lowercase().as_str())&&v.parse::<f64>().ok().is_some_and(|n|n>60.0){return Err("Power efficiency profile caps gameplay at 60 FPS; choose another profile for higher overrides.".into());}}}
     let mut seen=BTreeSet::new();let mut plans=Vec::new();let mut report=String::new();let mut changed=0;
     use std::fmt::Write as _;
     let _=writeln!(report,"CONFIGURATION AUDIT — {}\nOnly selected files. Exit the game before editing. Steam Cloud may overwrite local changes. No unknown keys are added.\n",game.name);
     for p in paths {
         let p=fs::canonicalize(&p).map_err(|e|e.to_string())?;
         if !seen.insert(p.clone()){continue;}
+        if report.encode_utf16().count()>240_000{return Err("Report exceeds safe display limit; review fewer files.".into());}
         if !core::supported(&game,&p){
             let _=writeln!(report,"READ-ONLY: {}\n{}\n",p.display(),inspect(&p).unwrap_or_else(|e|e));continue;
         }
@@ -54,4 +55,28 @@ pub fn inspect(p:&Path)->Result<String,String>{
         _=>"Unknown format",
     };
     Ok(format!("{result}. {} bytes. No automatic modifications.",b.len()))
+}
+
+#[cfg(test)]
+mod regression{
+    use super::*;
+    use crate::core::{Goals,Mode,Specs};
+    #[test]fn stale_review_rejected(){
+        let dir=std::env::temp_dir().join(format!("og-review-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let p=dir.join("GameUserSettings.ini");
+        fs::write(&p,"[/Script/Engine.GameUserSettings]\nFrameRateLimit=60.0\n").unwrap();
+        let game=Game{id:"1".into(),name:"Fixture".into(),dir:dir.clone(),library:dir.clone()};
+        let prefs=Preferences{specs:Specs{cpu:"CPU".into(),gpu:"GPU".into(),ram:16,threads:8,vram:8,fps:144},profile:0,mode:Mode::Balanced,goals:Goals([true,false,false,false,false,false,false,false,false,false,false]),steam:String::new()};
+        let rev=review(game,vec![p.clone()],prefs,vec![]).unwrap();
+        assert_eq!(rev.changed,1);assert_eq!(rev.rebuild().unwrap().len(),1);
+        fs::write(&p,"[/Script/Engine.GameUserSettings]\nFrameRateLimit=90.0\n").unwrap();
+        assert!(rev.rebuild().is_err());assert!(fs::read_to_string(&p).unwrap().contains("90.0"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]fn power_cap_override_rejected(){
+        let p=Preferences{profile:7,..Default::default()};
+        let g=Game{id:"1".into(),name:"Fixture".into(),dir:PathBuf::new(),library:PathBuf::new()};
+        assert!(review(g,vec![PathBuf::from("unused")],p,vec![("MaxFPS".into(),"144".into())]).err().unwrap().contains("60 FPS"));
+    }
 }

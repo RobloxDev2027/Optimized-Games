@@ -258,6 +258,7 @@ pub fn preview_custom(g:&Game,p:&Path,s:&Specs,mode:Mode,goals:Goals,overrides:&
     if rules.is_empty() {return Err("No supported settings for these goals and this file.".into());}
     let src=text_file(&p,2*1024*1024).map_err(|e|e.to_string())?;
     if src.contains('\0') {return Err("Binary or unsupported encoding.".into());}
+    if src.lines().any(|line|line.len()>64*1024){return Err("Configuration contains an unusually long line; read-only.".into());}
     let (after,changes,audit)=rewrite_audit(&src,a,&rules)?;
     Ok(Plan{path:p,before:src.into_bytes(),after:after.into_bytes(),changes,audit})
 }
@@ -265,6 +266,7 @@ pub fn preview_custom(g:&Game,p:&Path,s:&Specs,mode:Mode,goals:Goals,overrides:&
 mod tests {
     use super::*;
     #[test] fn vdf_paths() { let t=tokens(r#""libraryfolders" { "1" { "path" "D:\\SteamLibrary" } }"#); assert_eq!(value(&t,"path").unwrap(),r"D:\SteamLibrary"); }
+    #[test] fn windows_path_components(){for s in ["CON","nul.txt","foo.","foo ","a?b","COM1","a\0b"]{assert!(!safe_component(s));}assert!(safe_component("Game Name 2"));}
     #[test] fn path_guard() { for bad in ["..","../a","C:bad","a/b",r"a\b"] { assert!(!safe_component(bad)); } assert!(safe_component("Call of Duty")); }
     #[test] fn preserves_lines() { let s="[ScalabilityGroups]\r\nsg.ShadowQuality=3 ; hi\r\n[Other]\r\nsg.ShadowQuality=3\r\n"; let (a,c)=rewrite(s,true,&[("sg.ShadowQuality","1".into())]).unwrap(); assert_eq!(a,"[ScalabilityGroups]\r\nsg.ShadowQuality=1 ; hi\r\n[Other]\r\nsg.ShadowQuality=3\r\n"); assert_eq!(c.len(),1); }
     #[test] fn bo3_comment() { let (a,c)=rewrite("MaxFPS = \"60\" // limit\nOther = 1",false,&[("MaxFPS","144".into())]).unwrap(); assert_eq!(a,"MaxFPS = \"144\" // limit\nOther = 1"); assert_eq!(c.len(),1); }

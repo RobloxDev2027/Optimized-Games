@@ -31,11 +31,11 @@ struct Ui {
 impl Ui {
     fn build(p:&Preferences)->Result<Self,nwg::NwgError>{
         let mut u=Self::default();
-        nwg::Window::builder().flags(nwg::WindowFlags::WINDOW|nwg::WindowFlags::VISIBLE).size((1240,880)).position((40,40)).title("Optimized Games 2.1 | Clean native engine").build(&mut u.window)?;
+        nwg::Window::builder().flags(nwg::WindowFlags::WINDOW|nwg::WindowFlags::VISIBLE).size((1240,880)).position((40,40)).title("Optimized Games 2.1.1 | Native engine").build(&mut u.window)?;
         macro_rules! label {($id:ident,$text:expr)=>{nwg::Label::builder().parent(&u.window).text($text).build(&mut u.$id)?;};}
         macro_rules! button {($id:ident,$text:expr)=>{nwg::Button::builder().parent(&u.window).text($text).build(&mut u.$id)?;};}
         macro_rules! input {($id:ident,$text:expr)=>{nwg::TextInput::builder().parent(&u.window).text($text).build(&mut u.$id)?;};}
-        label!(title,"OPTIMIZED GAMES  /  2.1  —  SELECT  ·  AUDIT  ·  OPTIMIZE  ·  VERIFY");
+        label!(title,"OPTIMIZED GAMES  /  2.1.1  —  SELECT  ·  AUDIT  ·  OPTIMIZE  ·  VERIFY");
         label!(library_label,"01   STEAM LIBRARY");
         input!(search,"");input!(steam,&p.steam);button!(scan,"Scan Steam");
         nwg::ListBox::builder().parent(&u.window).build(&mut u.games)?;
@@ -118,7 +118,7 @@ impl Ui {
         let q=self.search.text().to_lowercase();
         s.shown=s.games.iter().enumerate().filter_map(|(i,g)|g.name.to_lowercase().contains(&q).then_some(i)).collect();
         self.games.set_collection(s.shown.iter().map(|i|s.games[*i].name.clone()).collect());
-        if let Some(g)=&s.game{let index=s.shown.iter().position(|i|s.games[*i].dir==g.dir);self.games.set_selection(index);if index.is_none(){self.invalidate(s);s.game=None;s.files.clear();self.files.clear();self.game_label.set_text("02   CONFIGURATION FILES");self.text("Select a visible game.");}}
+        if let Some(g)=&s.game{let index=s.shown.iter().position(|i|s.games[*i].dir==g.dir);self.games.set_selection(index);if index.is_none(){self.invalidate(s);s.game=None;s.before=None;s.after=None;s.files.clear();self.files.clear();self.game_label.set_text("02   CONFIGURATION FILES");self.text("Select a visible game.");}}
     }
     fn scan(&self,s:&mut State){
         self.invalidate(s);s.game=None;s.files.clear();s.cache.clear();s.before=None;s.after=None;self.game_label.set_text("02   CONFIGURATION FILES");self.text("Scanning installed games...");self.files.clear();self.games.clear();s.shown.clear();s.games.clear();
@@ -191,7 +191,7 @@ pub fn run()->Result<(),String>{
         }else if evt==E::OnListBoxSelect{
             if handle==u.games.handle{
                 let game=u.games.selection().and_then(|i|s.shown.get(i)).and_then(|i|s.games.get(*i)).cloned();
-                if let Some(g)=game{u.extra.set_text("");u.discover(&mut s,g,false);}
+                if let Some(g)=game{u.extra.set_text("");u.discover(&mut s,g,false);}else{u.invalidate(&mut s);s.game=None;s.files.clear();u.files.clear();}
             }else if handle==u.files.handle||handle==u.goals.handle{u.invalidate(&mut s);}
         }else if evt==E::OnButtonClick{
             if handle==u.scan.handle{u.scan(&mut s);}
@@ -215,7 +215,7 @@ pub fn run()->Result<(),String>{
             }
             else if handle==u.apply.handle{
                 if !u.confirmed(){u.status("Confirm the game is closed and the reviewed files belong to it.");return;}
-                if let Some(r)=s.review.take(){u.task(&mut s,"Rechecking reviewed hashes, game processes and backups...",move||ResultEvent::Applied(engine::apply_review(r)));}
+                if let Some(r)=s.review.take(){u.clear_confirm();u.task(&mut s,"Rechecking reviewed hashes, game processes and backups...",move||ResultEvent::Applied(engine::apply_review(r)));}
             }
             else if handle==u.restore.handle{
                 // Require the exact backup target to be displayed and separately confirmed.

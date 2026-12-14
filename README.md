@@ -1,10 +1,10 @@
-# Optimized Games 2.1.0 — Clean native Windows engine
+# Optimized Games 2.1.1 — Clean native Windows engine
 
 Rust 1.89+ · Win32 desktop · Windows 10/11. No OpenGL or embedded browser. This is a test release.
 
 ## Download
 
-Use the latest successful [Windows V2.1 CI build](https://github.com/RobloxDev2027/Optimized-Games/actions). Extract the ZIP and run Optimized-Games-v2.1.exe. Unsigned binary. Source build: cargo test, cargo build --release.
+Use the latest successful [Windows V2.1.1 CI build](https://github.com/RobloxDev2027/Optimized-Games/actions). Extract the ZIP and run Optimized-Games-v2.1.1.exe. Unsigned binary. Source build: cargo test, cargo build --release.
 
 ## Workflow
 
@@ -36,3 +36,6 @@ MWIII cod23 CST, BO3 players/config.ini, Unreal GameUserSettings.ini are the sup
 Previous preferences/backups retain their paths and formats. No V1 renderer or alternate legacy execution path. Measure idle RAM, startup and game performance on actual Windows hardware.
 
 References: https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md · https://doc.rust-lang.org/std/fs/struct.File.html · https://docs.rs/native-windows-gui/1.0.13/native_windows_gui/
+
+## V2.1.1 maintenance
+Node 24 Actions: checkout v7.0.1 and upload-artifact v7.0.2 pinned by commit. CI resolves dependencies once and uses the same lockfile for tests and release; the lockfile is included with the build, not committed yet. Build checksum and Rust version are included. Pending transactions block later applies until restored, corrupt journals block writes, and a second process check runs before replacement. Existing completed journals deserialize with pending=false. Discovery rejects malformed manifest IDs, unsafe Windows directory names and duplicate traversal. Stale reviews and power-cap overrides are regression tested. No claim that every possible bug is fixed.
