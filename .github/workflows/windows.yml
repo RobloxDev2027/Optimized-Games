@@ -1,0 +1,29 @@
+name: Windows V1
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup update stable
+      - name: Run unit tests
+        run: cargo +stable test
+      - name: Build release
+        run: cargo +stable build --release
+      - name: Stage executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/optimized-games.exe dist/Optimized-Games-v1.exe
+          Get-FileHash dist/Optimized-Games-v1.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Optimized-Games-v1-Windows-x64
+          path: dist/
+          if-no-files-found: error
